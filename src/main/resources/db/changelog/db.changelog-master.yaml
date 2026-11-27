@@ -11,3 +11,7 @@ databaseChangeLog:
   - include:
       file: changes/001-create-accounts.yaml
       relativeToChangelogFile: true
+
+  - include:
+      file: changes/002-create-transfers.yaml
+      relativeToChangelogFile: true

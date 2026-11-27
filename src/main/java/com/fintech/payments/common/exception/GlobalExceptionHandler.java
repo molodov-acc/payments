@@ -1,8 +1,11 @@
 package com.fintech.payments.common.exception;
 
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
@@ -18,6 +21,7 @@ import java.util.stream.Collectors;
  * Единый обработчик ошибок. Возвращает ProblemDetail (RFC 7807):
  * стандартные поля status/title/detail/type + собственные свойства (errors, timestamp).
  */
+@Slf4j
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
@@ -52,6 +56,58 @@ public class GlobalExceptionHandler {
 		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST,
 				"Parameter '%s' has invalid value '%s'".formatted(ex.getName(), ex.getValue()));
 		problem.setTitle("Invalid request parameter");
+		problem.setProperty("timestamp", Instant.now());
+		return problem;
+	}
+
+	@ExceptionHandler(BusinessRuleException.class)
+	public ProblemDetail handleBusinessRule(BusinessRuleException ex) {
+		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_ENTITY, ex.getMessage());
+		problem.setTitle("Business rule violation");
+		problem.setType(URI.create("https://api.payments.local/errors/business-rule"));
+		problem.setProperty("timestamp", Instant.now());
+		return problem;
+	}
+
+	@ExceptionHandler(ConflictException.class)
+	public ProblemDetail handleConflict(ConflictException ex) {
+		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+		problem.setTitle("Conflict");
+		problem.setType(URI.create("https://api.payments.local/errors/conflict"));
+		problem.setProperty("timestamp", Instant.now());
+		return problem;
+	}
+
+	@ExceptionHandler(BadRequestException.class)
+	public ProblemDetail handleBadRequest(BadRequestException ex) {
+		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, ex.getMessage());
+		problem.setTitle("Bad request");
+		problem.setType(URI.create("https://api.payments.local/errors/bad-request"));
+		problem.setProperty("timestamp", Instant.now());
+		return problem;
+	}
+
+	@ExceptionHandler(MissingRequestHeaderException.class)
+	public ProblemDetail handleMissingHeader(MissingRequestHeaderException ex) {
+		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST,
+				"Required header '%s' is missing".formatted(ex.getHeaderName()));
+		problem.setTitle("Missing request header");
+		problem.setType(URI.create("https://api.payments.local/errors/bad-request"));
+		problem.setProperty("timestamp", Instant.now());
+		return problem;
+	}
+
+	/**
+	 * Страховка на уровне БД: нарушение констрейнта (например, идемпотентность или CHECK).
+	 * Исключение логируется, наружу отдаётся 409 без деталей БД.
+	 */
+	@ExceptionHandler(DataIntegrityViolationException.class)
+	public ProblemDetail handleDataIntegrityViolation(DataIntegrityViolationException ex) {
+		log.warn("Data integrity violation", ex);
+		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+				"Request conflicts with the current state of the resource");
+		problem.setTitle("Data conflict");
+		problem.setType(URI.create("https://api.payments.local/errors/conflict"));
 		problem.setProperty("timestamp", Instant.now());
 		return problem;
 	}

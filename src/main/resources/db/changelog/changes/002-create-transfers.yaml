@@ -1,0 +1,156 @@
+databaseChangeLog:
+  - changeSet:
+      id: 002-create-transfers
+      author: molodov
+      changes:
+        - createTable:
+            tableName: transfers
+            columns:
+              - column:
+                  name: id
+                  type: uuid
+                  defaultValueComputed: gen_random_uuid()
+                  constraints:
+                    primaryKey: true
+                    primaryKeyName: pk_transfers
+                    nullable: false
+              - column:
+                  name: from_account_id
+                  type: uuid
+                  constraints:
+                    nullable: false
+              - column:
+                  name: to_account_id
+                  type: uuid
+                  constraints:
+                    nullable: false
+              - column:
+                  name: amount
+                  type: numeric(19,2)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: currency
+                  type: varchar(3)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: status
+                  type: varchar(30)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: description
+                  type: varchar(255)
+              - column:
+                  name: version
+                  type: bigint
+                  defaultValueNumeric: 0
+                  constraints:
+                    nullable: false
+              - column:
+                  name: created_at
+                  type: timestamptz
+                  defaultValueComputed: now()
+                  constraints:
+                    nullable: false
+              - column:
+                  name: updated_at
+                  type: timestamptz
+                  defaultValueComputed: now()
+                  constraints:
+                    nullable: false
+        - addForeignKeyConstraint:
+            baseTableName: transfers
+            baseColumnNames: from_account_id
+            constraintName: fk_transfers_from_account
+            referencedTableName: accounts
+            referencedColumnNames: id
+        - addForeignKeyConstraint:
+            baseTableName: transfers
+            baseColumnNames: to_account_id
+            constraintName: fk_transfers_to_account
+            referencedTableName: accounts
+            referencedColumnNames: id
+        - sql:
+            sql: ALTER TABLE transfers ADD CONSTRAINT chk_transfers_amount_positive CHECK (amount > 0)
+        - sql:
+            sql: ALTER TABLE transfers ADD CONSTRAINT chk_transfers_accounts_differ CHECK (from_account_id <> to_account_id)
+        - sql:
+            sql: ALTER TABLE transfers ADD CONSTRAINT chk_transfers_currency CHECK (currency ~ '^[A-Z]{3}$')
+        - createIndex:
+            tableName: transfers
+            indexName: idx_transfers_from_account_created
+            columns:
+              - column:
+                  name: from_account_id
+              - column:
+                  name: created_at
+        - createIndex:
+            tableName: transfers
+            indexName: idx_transfers_to_account_created
+            columns:
+              - column:
+                  name: to_account_id
+              - column:
+                  name: created_at
+
+        # Таблица идемпотентности: ключ запроса -> сохранённый ответ.
+        # Уникальный индекс на request_key и есть защита от двойного списания.
+        - createTable:
+            tableName: idempotency_keys
+            columns:
+              - column:
+                  name: id
+                  type: uuid
+                  defaultValueComputed: gen_random_uuid()
+                  constraints:
+                    primaryKey: true
+                    primaryKeyName: pk_idempotency_keys
+                    nullable: false
+              - column:
+                  name: request_key
+                  type: varchar(64)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: request_hash
+                  type: varchar(64)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: response_status
+                  type: integer
+              - column:
+                  name: response_body
+                  type: text
+              - column:
+                  name: transfer_id
+                  type: uuid
+              - column:
+                  name: created_at
+                  type: timestamptz
+                  defaultValueComputed: now()
+                  constraints:
+                    nullable: false
+        - addUniqueConstraint:
+            tableName: idempotency_keys
+            columnNames: request_key
+            constraintName: uq_idempotency_keys_request_key
+        - addForeignKeyConstraint:
+            baseTableName: idempotency_keys
+            baseColumnNames: transfer_id
+            constraintName: fk_idempotency_keys_transfer
+            referencedTableName: transfers
+            referencedColumnNames: id
+        - createIndex:
+            tableName: idempotency_keys
+            indexName: idx_idempotency_keys_created_at
+            columns:
+              - column:
+                  name: created_at
+      rollback:
+        - dropTable:
+            tableName: idempotency_keys
+        - dropTable:
+            tableName: transfers
