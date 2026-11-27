@@ -1,0 +1,48 @@
+spring:
+  application:
+    name: payment-processing-service
+
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/payments}
+    username: ${DB_USER:payments}
+    password: ${DB_PASSWORD:payments}
+    hikari:
+      pool-name: payments-pool
+      maximum-pool-size: 10
+      minimum-idle: 2
+
+  jpa:
+    # Отключаем Open Session In View: все нужные данные должны быть загружены в сервисном слое
+    open-in-view: false
+    hibernate:
+      # Схему создаёт только Liquibase. Hibernate лишь проверяет соответствие Entity <-> БД
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+        default_batch_fetch_size: 32
+
+  liquibase:
+    change-log: classpath:db/changelog/db.changelog-master.yaml
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+
+server:
+  port: 8080
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+
+logging:
+  level:
+    com.fintech.payments: DEBUG
+    org.hibernate.SQL: DEBUG
