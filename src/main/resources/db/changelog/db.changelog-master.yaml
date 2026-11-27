@@ -1,9 +1,13 @@
 databaseChangeLog:
   # Точка входа для всех миграций.
-  # На Шаге 2 сюда добавятся include-файлы со схемой accounts / transfers / idempotency.
+  # Каждое изменение схемы — отдельный файл в changes/, подключается через include.
   - changeSet:
       id: 000-baseline
       author: molodov
       changes:
         - tagDatabase:
             tag: baseline
+
+  - include:
+      file: changes/001-create-accounts.yaml
+      relativeToChangelogFile: true
