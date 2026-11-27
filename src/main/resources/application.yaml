@@ -28,6 +28,21 @@ spring:
 
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    # Сериализаторы заданы в KafkaProducerConfig (JsonSerializer с общим ObjectMapper).
+    producer:
+      acks: all
+      properties:
+        # Идемпотентный продюсер: брокер отбрасывает дубликаты при ретраях,
+        # порядок в партиции сохраняется.
+        enable.idempotence: true
+        max.in.flight.requests.per.connection: 5
+        # Не тащим Java-класс в заголовки: контракт события — это JSON, а не FQCN.
+        spring.json.add.type.headers: false
+
+app:
+  kafka:
+    topics:
+      transfer-initiated: ${KAFKA_TOPIC_TRANSFER_INITIATED:transfer.initiated}
 
 server:
   port: 8080

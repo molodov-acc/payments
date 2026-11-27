@@ -15,15 +15,18 @@ import com.fintech.payments.transfer.domain.Transfer;
 import com.fintech.payments.transfer.domain.TransferStatus;
 import com.fintech.payments.transfer.dto.CreateTransferRequest;
 import com.fintech.payments.transfer.dto.TransferResponse;
+import com.fintech.payments.transfer.event.TransferInitiatedEvent;
 import com.fintech.payments.transfer.mapper.TransferMapper;
 import com.fintech.payments.transfer.repository.TransferRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mapstruct.factory.Mappers;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -56,6 +59,9 @@ class TransferServiceTest {
 	@Mock
 	private TransferExecutionService transferExecutionService;
 
+	@Mock
+	private ApplicationEventPublisher eventPublisher;
+
 	private final ObjectMapper objectMapper = JsonMapper.builder()
 			.addModule(new JavaTimeModule())
 			.build();
@@ -69,7 +75,8 @@ class TransferServiceTest {
 				Mappers.getMapper(TransferMapper.class),
 				idempotencyService,
 				objectMapper,
-				transferExecutionService
+				transferExecutionService,
+				eventPublisher
 		);
 	}
 
@@ -102,6 +109,15 @@ class TransferServiceTest {
 		assertThat(result.response().description()).isEqualTo("rent");
 		assertThat(savedStatuses).containsExactly(TransferStatus.PENDING);
 
+		var eventCaptor = ArgumentCaptor.forClass(TransferInitiatedEvent.class);
+		verify(eventPublisher).publishEvent(eventCaptor.capture());
+		assertThat(eventCaptor.getValue().transferId()).isEqualTo(result.response().id());
+		assertThat(eventCaptor.getValue().fromAccountId()).isEqualTo(source.getId());
+		assertThat(eventCaptor.getValue().toAccountId()).isEqualTo(target.getId());
+		assertThat(eventCaptor.getValue().amount()).isEqualByComparingTo("100.00");
+		assertThat(eventCaptor.getValue().currency()).isEqualTo("RUB");
+		assertThat(eventCaptor.getValue().occurredAt()).isNotNull();
+
 		InOrder inOrder = inOrder(transferExecutionService, transferRepository);
 		inOrder.verify(transferExecutionService).lockAndValidateAccounts(source.getId(), target.getId());
 		inOrder.verify(transferRepository).save(any(Transfer.class));
@@ -129,6 +145,7 @@ class TransferServiceTest {
 		assertThat(result.replayed()).isTrue();
 		assertThat(result.response().id()).isEqualTo(storedResponse.id());
 		verify(transferRepository, never()).save(any());
+		verify(eventPublisher, never()).publishEvent(any(TransferInitiatedEvent.class));
 	}
 
 	@Test
@@ -167,6 +184,7 @@ class TransferServiceTest {
 
 		verify(transferRepository, never()).save(any());
 		verify(transferExecutionService, never()).apply(any(), any());
+		verify(eventPublisher, never()).publishEvent(any(TransferInitiatedEvent.class));
 	}
 
 	private static Account account(String currency, AccountStatus status) {

@@ -11,14 +11,17 @@ import com.fintech.payments.idempotency.service.RequestHasher;
 import com.fintech.payments.transfer.domain.Transfer;
 import com.fintech.payments.transfer.dto.CreateTransferRequest;
 import com.fintech.payments.transfer.dto.TransferResponse;
+import com.fintech.payments.transfer.event.TransferInitiatedEvent;
 import com.fintech.payments.transfer.mapper.TransferMapper;
 import com.fintech.payments.transfer.repository.TransferRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.RoundingMode;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -31,6 +34,7 @@ public class TransferService {
 	private final IdempotencyService idempotencyService;
 	private final ObjectMapper objectMapper;
 	private final TransferExecutionService transferExecutionService;
+	private final ApplicationEventPublisher eventPublisher;
 
 	/**
 	 * Создаёт перевод: блокирует счета, двигает деньги и сохраняет ответ для идемпотентности.
@@ -65,6 +69,17 @@ public class TransferService {
 		// Движение денег в той же транзакции: перевод, балансы и запись идемпотентности
 		// коммитятся атомарно. В Шаге 7 вызов переедет в антифрод-консьюмер (после APPROVE).
 		transferExecutionService.apply(transfer, accounts);
+
+		// Событие уйдёт в Kafka только после успешного коммита (AFTER_COMMIT):
+		// откат БД не должен порождать событие о несуществующем переводе.
+		eventPublisher.publishEvent(new TransferInitiatedEvent(
+				transfer.getId(),
+				transfer.getFromAccountId(),
+				transfer.getToAccountId(),
+				transfer.getAmount(),
+				transfer.getCurrency(),
+				Instant.now()
+		));
 
 		var response = transferMapper.toResponse(transfer);
 		// Ключ идемпотентности пишется в той же транзакции, что и перевод:
