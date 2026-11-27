@@ -76,6 +76,14 @@ public class Transfer {
 		return transfer;
 	}
 
+	public void complete() {
+		this.status = TransferStatus.COMPLETED;
+	}
+
+	public void markFailed() {
+		this.status = TransferStatus.FAILED;
+	}
+
 	@PrePersist
 	void onCreate() {
 		var now = Instant.now();

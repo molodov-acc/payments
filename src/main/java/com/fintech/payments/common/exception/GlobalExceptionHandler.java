@@ -2,6 +2,7 @@ package com.fintech.payments.common.exception;
 
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -93,6 +94,21 @@ public class GlobalExceptionHandler {
 				"Required header '%s' is missing".formatted(ex.getHeaderName()));
 		problem.setTitle("Missing request header");
 		problem.setType(URI.create("https://api.payments.local/errors/bad-request"));
+		problem.setProperty("timestamp", Instant.now());
+		return problem;
+	}
+
+	/**
+	 * Конкурентное изменение строки, которое не удалось сериализовать блокировкой.
+	 * Клиент может безопасно повторить запрос (для перевода — с тем же Idempotency-Key).
+	 */
+	@ExceptionHandler(ObjectOptimisticLockingFailureException.class)
+	public ProblemDetail handleOptimisticLock(ObjectOptimisticLockingFailureException ex) {
+		log.warn("Optimistic lock conflict", ex);
+		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+				"Resource was modified concurrently, please retry");
+		problem.setTitle("Concurrent modification");
+		problem.setType(URI.create("https://api.payments.local/errors/conflict"));
 		problem.setProperty("timestamp", Instant.now());
 		return problem;
 	}

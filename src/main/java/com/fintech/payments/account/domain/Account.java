@@ -1,5 +1,6 @@
 package com.fintech.payments.account.domain;
 
+import com.fintech.payments.common.exception.InsufficientFundsException;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -65,6 +66,23 @@ public class Account {
 		account.balance = initialBalance;
 		account.status = AccountStatus.ACTIVE;
 		return account;
+	}
+
+	/**
+	 * Списание. Инвариант "баланс не может быть отрицательным" проверяется здесь,
+	 * а CHECK-констрейнт в БД остаётся последним рубежом.
+	 */
+	public void withdraw(BigDecimal amount) {
+		if (balance.compareTo(amount) < 0) {
+			throw new InsufficientFundsException(
+					"Insufficient funds on account %s: balance %s, required %s"
+							.formatted(id, balance.toPlainString(), amount.toPlainString()));
+		}
+		balance = balance.subtract(amount);
+	}
+
+	public void deposit(BigDecimal amount) {
+		balance = balance.add(amount);
 	}
 
 	@PrePersist

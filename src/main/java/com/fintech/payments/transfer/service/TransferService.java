@@ -2,11 +2,7 @@ package com.fintech.payments.transfer.service;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fintech.payments.account.domain.Account;
-import com.fintech.payments.account.domain.AccountStatus;
-import com.fintech.payments.account.repository.AccountRepository;
 import com.fintech.payments.common.exception.BadRequestException;
-import com.fintech.payments.common.exception.BusinessRuleException;
 import com.fintech.payments.common.exception.ConflictException;
 import com.fintech.payments.common.exception.ResourceNotFoundException;
 import com.fintech.payments.idempotency.domain.IdempotencyRecord;
@@ -31,14 +27,14 @@ import java.util.UUID;
 public class TransferService {
 
 	private final TransferRepository transferRepository;
-	private final AccountRepository accountRepository;
 	private final TransferMapper transferMapper;
 	private final IdempotencyService idempotencyService;
 	private final ObjectMapper objectMapper;
+	private final TransferExecutionService transferExecutionService;
 
 	/**
-	 * Создаёт перевод в статусе PENDING.
-	 * Движение денег и пессимистичные блокировки — Шаг 4.
+	 * Создаёт перевод: блокирует счета, двигает деньги и сохраняет ответ для идемпотентности.
+	 * Блокировки берутся до создания перевода, чтобы не читать счета в обход блокировки.
 	 */
 	@Transactional
 	public TransferCreationResult create(String idempotencyKey, CreateTransferRequest request) {
@@ -50,19 +46,25 @@ public class TransferService {
 			return replay(existing.get(), requestHash);
 		}
 
-		var source = loadAccount(request.fromAccountId());
-		var target = loadAccount(request.toAccountId());
-		validateBusinessRules(source, target);
+		// Счета блокируются до любых чтений в этой транзакции. Если прочитать их сначала
+		// обычным findById, в persistence context останется копия со старой @Version,
+		// и последующий UPDATE упадёт с ObjectOptimisticLockingFailureException.
+		var accounts = transferExecutionService.lockAndValidateAccounts(
+				request.fromAccountId(), request.toAccountId());
 
 		var amount = request.amount().setScale(2, RoundingMode.UNNECESSARY);
 		var transfer = Transfer.initiate(
-				source.getId(),
-				target.getId(),
+				accounts.source().getId(),
+				accounts.target().getId(),
 				amount,
-				source.getCurrency(),
+				accounts.source().getCurrency(),
 				normalizeDescription(request.description())
 		);
 		transferRepository.save(transfer);
+
+		// Движение денег в той же транзакции: перевод, балансы и запись идемпотентности
+		// коммитятся атомарно. В Шаге 7 вызов переедет в антифрод-консьюмер (после APPROVE).
+		transferExecutionService.apply(transfer, accounts);
 
 		var response = transferMapper.toResponse(transfer);
 		// Ключ идемпотентности пишется в той же транзакции, что и перевод:
@@ -82,27 +84,6 @@ public class TransferService {
 		return transferRepository.findById(id)
 				.map(transferMapper::toResponse)
 				.orElseThrow(() -> new ResourceNotFoundException("Transfer %s not found".formatted(id)));
-	}
-
-	private Account loadAccount(UUID id) {
-		return accountRepository.findById(id)
-				.orElseThrow(() -> new ResourceNotFoundException("Account %s not found".formatted(id)));
-	}
-
-	private static void validateBusinessRules(Account source, Account target) {
-		if (source.getId().equals(target.getId())) {
-			throw new BusinessRuleException("Source and destination accounts must differ");
-		}
-		if (source.getStatus() != AccountStatus.ACTIVE) {
-			throw new BusinessRuleException("Source account %s is not active".formatted(source.getId()));
-		}
-		if (target.getStatus() != AccountStatus.ACTIVE) {
-			throw new BusinessRuleException("Destination account %s is not active".formatted(target.getId()));
-		}
-		if (!source.getCurrency().equals(target.getCurrency())) {
-			throw new BusinessRuleException("Currency mismatch: %s and %s"
-					.formatted(source.getCurrency(), target.getCurrency()));
-		}
 	}
 
 	private TransferCreationResult replay(IdempotencyRecord record, String requestHash) {

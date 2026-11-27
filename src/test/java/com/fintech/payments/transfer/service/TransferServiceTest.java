@@ -5,7 +5,6 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.fintech.payments.account.domain.Account;
 import com.fintech.payments.account.domain.AccountStatus;
-import com.fintech.payments.account.repository.AccountRepository;
 import com.fintech.payments.common.exception.BadRequestException;
 import com.fintech.payments.common.exception.BusinessRuleException;
 import com.fintech.payments.common.exception.ConflictException;
@@ -22,12 +21,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mapstruct.factory.Mappers;
-import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -36,6 +36,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -49,10 +51,10 @@ class TransferServiceTest {
 	private TransferRepository transferRepository;
 
 	@Mock
-	private AccountRepository accountRepository;
+	private IdempotencyService idempotencyService;
 
 	@Mock
-	private IdempotencyService idempotencyService;
+	private TransferExecutionService transferExecutionService;
 
 	private final ObjectMapper objectMapper = JsonMapper.builder()
 			.addModule(new JavaTimeModule())
@@ -64,34 +66,46 @@ class TransferServiceTest {
 	void setUp() {
 		transferService = new TransferService(
 				transferRepository,
-				accountRepository,
 				Mappers.getMapper(TransferMapper.class),
 				idempotencyService,
-				objectMapper
+				objectMapper,
+				transferExecutionService
 		);
 	}
 
 	@Test
-	void create_storesPendingTransferAndIdempotencyRecord() {
+	void create_locksAccountsAppliesTransferAndStoresIdempotencyRecord() {
 		var source = account("RUB", AccountStatus.ACTIVE);
 		var target = account("RUB", AccountStatus.ACTIVE);
-		givenAccounts(source, target);
+		var locked = new TransferExecutionService.LockedAccounts(source, target);
+		var savedStatuses = new ArrayList<TransferStatus>();
 		when(idempotencyService.findByKey(IDEMPOTENCY_KEY)).thenReturn(Optional.empty());
-		when(transferRepository.save(any(Transfer.class)))
-				.thenAnswer(invocation -> invocation.getArgument(0));
+		when(transferExecutionService.lockAndValidateAccounts(source.getId(), target.getId()))
+				.thenReturn(locked);
+		when(transferRepository.save(any(Transfer.class))).thenAnswer(invocation -> {
+			var transfer = invocation.getArgument(0, Transfer.class);
+			savedStatuses.add(transfer.getStatus());
+			return transfer;
+		});
+		doAnswer(invocation -> {
+			invocation.getArgument(0, Transfer.class).complete();
+			return null;
+		}).when(transferExecutionService).apply(any(Transfer.class), eq(locked));
 
 		var result = transferService.create(IDEMPOTENCY_KEY,
 				new CreateTransferRequest(source.getId(), target.getId(), new BigDecimal("100"), " rent "));
 
 		assertThat(result.replayed()).isFalse();
-		assertThat(result.response().status()).isEqualTo(TransferStatus.PENDING);
+		assertThat(result.response().status()).isEqualTo(TransferStatus.COMPLETED);
 		assertThat(result.response().currency()).isEqualTo("RUB");
 		assertThat(result.response().amount()).isEqualByComparingTo("100.00");
 		assertThat(result.response().description()).isEqualTo("rent");
+		assertThat(savedStatuses).containsExactly(TransferStatus.PENDING);
 
-		var captor = ArgumentCaptor.forClass(Transfer.class);
-		verify(transferRepository).save(captor.capture());
-		assertThat(captor.getValue().getStatus()).isEqualTo(TransferStatus.PENDING);
+		InOrder inOrder = inOrder(transferExecutionService, transferRepository);
+		inOrder.verify(transferExecutionService).lockAndValidateAccounts(source.getId(), target.getId());
+		inOrder.verify(transferRepository).save(any(Transfer.class));
+		inOrder.verify(transferExecutionService).apply(any(Transfer.class), eq(locked));
 		verify(idempotencyService).storeCompleted(
 				eq(IDEMPOTENCY_KEY), anyString(), eq(201), anyString(), any());
 	}
@@ -132,40 +146,27 @@ class TransferServiceTest {
 	}
 
 	@Test
-	void create_throwsWhenSourceAndTargetAreTheSameAccount() {
-		var source = account("RUB", AccountStatus.ACTIVE);
-		when(accountRepository.findById(source.getId())).thenReturn(Optional.of(source));
-		when(idempotencyService.findByKey(IDEMPOTENCY_KEY)).thenReturn(Optional.empty());
-
-		assertThatThrownBy(() -> transferService.create(IDEMPOTENCY_KEY,
-				new CreateTransferRequest(source.getId(), source.getId(), new BigDecimal("100"), null)))
-				.isInstanceOf(BusinessRuleException.class)
-				.hasMessageContaining("must differ");
-	}
-
-	@Test
-	void create_throwsWhenCurrenciesDiffer() {
-		var source = account("RUB", AccountStatus.ACTIVE);
-		var target = account("USD", AccountStatus.ACTIVE);
-		givenAccounts(source, target);
-		when(idempotencyService.findByKey(IDEMPOTENCY_KEY)).thenReturn(Optional.empty());
-
-		assertThatThrownBy(() -> transferService.create(IDEMPOTENCY_KEY,
-				new CreateTransferRequest(source.getId(), target.getId(), new BigDecimal("100"), null)))
-				.isInstanceOf(BusinessRuleException.class)
-				.hasMessageContaining("Currency mismatch");
-	}
-
-	@Test
 	void create_throwsWhenIdempotencyKeyIsTooShort() {
 		assertThatThrownBy(() -> transferService.create("short",
 				new CreateTransferRequest(UUID.randomUUID(), UUID.randomUUID(), new BigDecimal("100"), null)))
 				.isInstanceOf(BadRequestException.class);
 	}
 
-	private void givenAccounts(Account source, Account target) {
-		when(accountRepository.findById(source.getId())).thenReturn(Optional.of(source));
-		when(accountRepository.findById(target.getId())).thenReturn(Optional.of(target));
+	@Test
+	void create_doesNotSaveTransferWhenAccountsCannotBeLocked() {
+		var source = account("RUB", AccountStatus.ACTIVE);
+		var target = account("RUB", AccountStatus.ACTIVE);
+		when(idempotencyService.findByKey(IDEMPOTENCY_KEY)).thenReturn(Optional.empty());
+		when(transferExecutionService.lockAndValidateAccounts(source.getId(), target.getId()))
+				.thenThrow(new BusinessRuleException("Source account is not active"));
+
+		assertThatThrownBy(() -> transferService.create(IDEMPOTENCY_KEY,
+				new CreateTransferRequest(source.getId(), target.getId(), new BigDecimal("100"), null)))
+				.isInstanceOf(BusinessRuleException.class)
+				.hasMessageContaining("not active");
+
+		verify(transferRepository, never()).save(any());
+		verify(transferExecutionService, never()).apply(any(), any());
 	}
 
 	private static Account account(String currency, AccountStatus status) {
