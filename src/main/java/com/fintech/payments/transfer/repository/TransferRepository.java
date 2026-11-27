@@ -1,7 +1,10 @@
 package com.fintech.payments.transfer.repository;
 
 import com.fintech.payments.transfer.domain.Transfer;
+import com.fintech.payments.transfer.domain.TransferStatus;
 import jakarta.persistence.LockModeType;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
@@ -36,5 +39,12 @@ public interface TransferRepository extends JpaRepository<Transfer, UUID> {
 	long countInitiatedBetween(@Param("fromAccountId") UUID fromAccountId,
 							   @Param("from") Instant from,
 							   @Param("to") Instant to);
+
+	/**
+	 * Очередь разбора: переводы в заданном статусе. Сортировку и размер
+	 * страницы задаёт сервис (FIFO по createdAt), запрос покрывает
+	 * индекс idx_transfers_status_created.
+	 */
+	Page<Transfer> findByStatus(TransferStatus status, Pageable pageable);
 }
 

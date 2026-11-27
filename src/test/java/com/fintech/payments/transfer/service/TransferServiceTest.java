@@ -27,9 +27,14 @@ import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -41,6 +46,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -181,6 +187,78 @@ class TransferServiceTest {
 
 		verify(transferRepository, never()).save(any());
 		verify(eventPublisher, never()).publishEvent(any(TransferInitiatedEvent.class));
+	}
+
+	@Test
+	void search_mapsQueuePageAndUsesFifoSort() {
+		var first = transfer(TransferStatus.FRAUD_CHECK, CREATED_AT);
+		var second = transfer(TransferStatus.FRAUD_CHECK, CREATED_AT.plusSeconds(60));
+		when(transferRepository.findByStatus(eq(TransferStatus.FRAUD_CHECK), any(Pageable.class)))
+				.thenReturn(new PageImpl<>(List.of(first, second), PageRequest.of(0, 20), 2));
+
+		var page = transferService.search(TransferStatus.FRAUD_CHECK, 0, 20);
+
+		assertThat(page.content()).hasSize(2);
+		assertThat(page.content().getFirst().id()).isEqualTo(first.getId());
+		assertThat(page.page()).isZero();
+		assertThat(page.size()).isEqualTo(20);
+		assertThat(page.totalElements()).isEqualTo(2);
+		assertThat(page.totalPages()).isEqualTo(1);
+
+		var captor = ArgumentCaptor.forClass(Pageable.class);
+		verify(transferRepository).findByStatus(eq(TransferStatus.FRAUD_CHECK), captor.capture());
+		var sort = captor.getValue().getSort();
+		assertThat(sort.getOrderFor("createdAt")).isNotNull();
+		assertThat(sort.getOrderFor("createdAt").getDirection()).isEqualTo(Sort.Direction.ASC);
+		assertThat(sort.getOrderFor("id")).isNotNull();
+	}
+
+	@Test
+	void search_withoutStatusUsesFindAll() {
+		when(transferRepository.findAll(any(Pageable.class)))
+				.thenReturn(new PageImpl<>(List.of(), PageRequest.of(0, 20), 0));
+
+		var page = transferService.search(null, 0, 20);
+
+		assertThat(page.content()).isEmpty();
+		assertThat(page.totalElements()).isZero();
+		verify(transferRepository, never()).findByStatus(any(), any());
+	}
+
+	@Test
+	void search_rejectsNegativePageBeforeQueryingDatabase() {
+		assertThatThrownBy(() -> transferService.search(TransferStatus.FRAUD_CHECK, -1, 20))
+				.isInstanceOf(BadRequestException.class)
+				.hasMessageContaining("page");
+
+		verifyNoInteractions(transferRepository);
+	}
+
+	@Test
+	void search_rejectsPageSizeAboveLimit() {
+		assertThatThrownBy(() -> transferService.search(null, 0, 101))
+				.isInstanceOf(BadRequestException.class)
+				.hasMessageContaining("size");
+
+		verifyNoInteractions(transferRepository);
+	}
+
+	@Test
+	void search_rejectsZeroPageSize() {
+		assertThatThrownBy(() -> transferService.search(null, 0, 0))
+				.isInstanceOf(BadRequestException.class)
+				.hasMessageContaining("size");
+
+		verifyNoInteractions(transferRepository);
+	}
+
+	private static Transfer transfer(TransferStatus status, Instant createdAt) {
+		var transfer = Transfer.initiate(UUID.randomUUID(), UUID.randomUUID(),
+				new BigDecimal("150000.00"), "RUB", "rent");
+		transfer.setId(UUID.randomUUID());
+		transfer.setCreatedAt(createdAt);
+		transfer.setStatus(status);
+		return transfer;
 	}
 
 	private static Account account(String currency, AccountStatus status) {

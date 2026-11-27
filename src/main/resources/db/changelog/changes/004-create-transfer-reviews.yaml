@@ -1,0 +1,88 @@
+databaseChangeLog:
+  # Append-only аудит ручного разбора. fraud_checks — решение автоматики,
+  # transfer_reviews — решение человека: разные авторы, разный смысл,
+  # поэтому разные таблицы. Строка пишется один раз и не обновляется:
+  # API не имеет update/delete, у Entity нет сеттеров.
+  - changeSet:
+      id: 004-create-transfer-reviews
+      author: molodov
+      changes:
+        - createTable:
+            tableName: transfer_reviews
+            columns:
+              - column:
+                  name: id
+                  type: uuid
+                  defaultValueComputed: gen_random_uuid()
+                  constraints:
+                    primaryKey: true
+                    primaryKeyName: pk_transfer_reviews
+                    nullable: false
+              - column:
+                  name: transfer_id
+                  type: uuid
+                  constraints:
+                    nullable: false
+              - column:
+                  name: action
+                  type: varchar(20)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: reviewer
+                  type: varchar(100)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: comment
+                  type: varchar(500)
+              # Статус, из которого перевод забрал ревьюер (сейчас всегда FRAUD_CHECK).
+              # Храним явно: аудит должен читаться без реконструкции истории.
+              - column:
+                  name: previous_status
+                  type: varchar(30)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: created_at
+                  type: timestamptz
+                  defaultValueComputed: now()
+                  constraints:
+                    nullable: false
+        # Один перевод — одно ручное решение. UNIQUE создаёт и индекс
+        # по transfer_id, поэтому отдельный createIndex для него не нужен.
+        - addUniqueConstraint:
+            tableName: transfer_reviews
+            columnNames: transfer_id
+            constraintName: uq_transfer_reviews_transfer
+        - addForeignKeyConstraint:
+            baseTableName: transfer_reviews
+            baseColumnNames: transfer_id
+            constraintName: fk_transfer_reviews_transfer
+            referencedTableName: transfers
+            referencedColumnNames: id
+        - sql:
+            sql: ALTER TABLE transfer_reviews ADD CONSTRAINT chk_transfer_reviews_action CHECK (action IN ('APPROVE', 'REJECT'))
+        # История решений: "что происходило в разборе за период".
+        - createIndex:
+            tableName: transfer_reviews
+            indexName: idx_transfer_reviews_created_at
+            columns:
+              - column:
+                  name: created_at
+        # Очередь ручного разбора: where status = ? order by created_at.
+        # Без индекса каждый GET /transfers?status=... читает всю таблицу.
+        - createIndex:
+            tableName: transfers
+            indexName: idx_transfers_status_created
+            columns:
+              - column:
+                  name: status
+              - column:
+                  name: created_at
+      rollback:
+        - dropTable:
+            tableName: transfer_reviews
+        - dropIndex:
+            tableName: transfers
+            indexName: idx_transfers_status_created

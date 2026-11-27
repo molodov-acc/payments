@@ -56,6 +56,8 @@ docker compose ps
 | `MANUAL_REVIEW` | `FRAUD_CHECK` | не двигаются, ждут ручного разбора |
 | `REJECT` | `REJECTED` | не двигаются, причина — в `status_reason` |
 
+Переводы в `FRAUD_CHECK` разбирает ревьюер через API — см. раздел «Ручной разбор».
+
 Если одобренный перевод не удалось исполнить (например, на счёте уже нет денег),
 он получает `FAILED`, причина также пишется в `status_reason`.
 
@@ -63,6 +65,53 @@ docker compose ps
 а исполнение идемпотентно по статусу (`COMPLETED` -> no-op). Повторный
 `POST` с тем же `Idempotency-Key` возвращает сохранённый снимок ответа (200);
 актуальный статус читается через `GET /api/v1/transfers/{id}`.
+
+## Ручной разбор (MANUAL_REVIEW)
+
+Очередь разбора — тот же ресурс переводов с фильтром по статусу и пагинацией.
+Сортировка фиксированная: FIFO по `created_at` ASC (старые заявки первыми),
+`page` >= 0, `1 <= size <= 100`:
+
+```bash
+curl "http://localhost:8080/api/v1/transfers?status=FRAUD_CHECK&page=0&size=20"
+```
+
+Решение принимает ревьюер; `APPROVE` двигает деньги существующим исполнением
+под пессимистичными блокировками, `REJECT` отклоняет перевод:
+
+```bash
+curl -X POST "http://localhost:8080/api/v1/transfers/<id>/review" \
+  -H "Content-Type: application/json" \
+  -H "X-Reviewer-Id: reviewer-1" \
+  -d '{"action":"APPROVE","comment":"documents checked"}'
+```
+
+| Действие | Что происходит | Ответ |
+|---|---|---|
+| `APPROVE` | `execute()` под блокировками; не хватило денег -> `FAILED` | `200` + актуальный `TransferResponse` |
+| `REJECT` | перевод отклонён, `status_reason = MANUAL_REVIEW_REJECT: <comment>` | `200` + актуальный `TransferResponse` |
+| повторный review | перевод уже разобран (статус не `FRAUD_CHECK`) | `409` |
+
+Контракт:
+- `comment` обязателен для `REJECT` (максимум 500 символов), для `APPROVE` — опционален;
+- `action` — строго `APPROVE` или `REJECT`, иначе `400`;
+- `X-Reviewer-Id` обязателен, 1..100 символов. **Это заглушка identity:**
+  значение не аутентифицируется, Spring Security появится отдельным шагом;
+- `page`/`size` вне диапазона -> `400` (а не `500` из `PageRequest`);
+- решение и исполнение — разные транзакции, поэтому бизнес-отказ исполнения
+  не откатывает аудит: перевод получает `FAILED`, а запись о решении остаётся;
+- повторный `review` для уже разобранного перевода -> `409`, деньги не двигаются
+  второй раз.
+
+Каждое решение append-only пишется в `transfer_reviews` (кто, когда, действие,
+комментарий, из какого статуса) — одна строка на перевод (`UNIQUE(transfer_id)`).
+Посмотреть историю:
+
+```bash
+docker compose exec postgres psql -U payments -d payments -c \
+  "select transfer_id, action, reviewer, comment, previous_status, created_at
+     from transfer_reviews order by created_at desc;"
+```
 
 ## Ошибки, повторы и DLT
 
@@ -162,6 +211,7 @@ com.fintech.payments
 ├── transfer/     переводы: api / dto / domain / repository / mapper / service / event
 ├── idempotency/  защита от повторных запросов (Idempotency-Key)
 ├── fraud/        антифрод: config / domain / repository / service / messaging
+├── review/       ручной разбор: api / dto / domain / repository / service
 └── ...
 ```
 

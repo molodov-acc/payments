@@ -1,5 +1,7 @@
 package com.fintech.payments.transfer.service;
 
+import com.fintech.payments.common.dto.PageResponse;
+import com.fintech.payments.transfer.domain.TransferStatus;
 import com.fintech.payments.transfer.dto.CreateTransferRequest;
 import com.fintech.payments.transfer.dto.TransferResponse;
 import lombok.RequiredArgsConstructor;
@@ -36,6 +38,14 @@ public class TransferFacade {
 
 	public TransferResponse getById(UUID id) {
 		return transferService.getById(id);
+	}
+
+	/**
+	 * Единая точка входа контроллера: пагинация и валидация параметров
+	 * живут в TransferService.search.
+	 */
+	public PageResponse<TransferResponse> list(TransferStatus status, int page, int size) {
+		return transferService.search(status, page, size);
 	}
 
 	private static boolean isIdempotencyRace(DataIntegrityViolationException ex) {

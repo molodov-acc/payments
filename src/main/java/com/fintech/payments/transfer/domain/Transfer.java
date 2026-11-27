@@ -95,6 +95,16 @@ public class Transfer {
 	}
 
 	/**
+	 * APPROVE в ручном разборе: человек одобрил перевод, деньги ещё не двигались.
+	 * Переводим в PENDING — из этого же статуса стартует автоматически одобренный
+	 * перевод, поэтому контракт execute() менять не нужно.
+	 */
+	public void approveManually() {
+		this.status = TransferStatus.PENDING;
+		this.statusReason = null;
+	}
+
+	/**
 	 * REJECT: антифрод отклонил перевод, деньги не двигались.
 	 */
 	public void reject(String reason) {

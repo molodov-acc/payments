@@ -19,3 +19,7 @@ databaseChangeLog:
   - include:
       file: changes/003-create-fraud-checks.yaml
       relativeToChangelogFile: true
+
+  - include:
+      file: changes/004-create-transfer-reviews.yaml
+      relativeToChangelogFile: true

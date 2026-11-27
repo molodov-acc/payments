@@ -1,5 +1,7 @@
 package com.fintech.payments.transfer.api;
 
+import com.fintech.payments.common.dto.PageResponse;
+import com.fintech.payments.transfer.domain.TransferStatus;
 import com.fintech.payments.transfer.dto.CreateTransferRequest;
 import com.fintech.payments.transfer.dto.TransferResponse;
 import com.fintech.payments.transfer.service.TransferFacade;
@@ -13,6 +15,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 
@@ -37,6 +40,14 @@ public class TransferController {
 				.buildAndExpand(result.response().id())
 				.toUri();
 		return ResponseEntity.status(httpStatus).location(location).body(result.response());
+	}
+
+	@GetMapping
+	public PageResponse<TransferResponse> list(
+			@RequestParam(required = false) TransferStatus status,
+			@RequestParam(defaultValue = "0") int page,
+			@RequestParam(defaultValue = "20") int size) {
+		return transferFacade.list(status, page, size);
 	}
 
 	@GetMapping("/{id}")
