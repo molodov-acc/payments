@@ -2,9 +2,11 @@ package com.fintech.payments.common.exception;
 
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -28,11 +30,7 @@ public class GlobalExceptionHandler {
 
 	@ExceptionHandler(ResourceNotFoundException.class)
 	public ProblemDetail handleNotFound(ResourceNotFoundException ex) {
-		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, ex.getMessage());
-		problem.setTitle("Resource not found");
-		problem.setType(URI.create("https://api.payments.local/errors/not-found"));
-		problem.setProperty("timestamp", Instant.now());
-		return problem;
+		return problem(HttpStatus.NOT_FOUND, "Resource not found", ex.getMessage(), "not-found");
 	}
 
 	@ExceptionHandler(MethodArgumentNotValidException.class)
@@ -44,58 +42,38 @@ public class GlobalExceptionHandler {
 						(first, duplicate) -> first,
 						LinkedHashMap::new));
 
-		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, "Request validation failed");
-		problem.setTitle("Validation failed");
-		problem.setType(URI.create("https://api.payments.local/errors/validation"));
+		var problem = problem(HttpStatus.BAD_REQUEST, "Validation failed",
+				"Request validation failed", "validation");
 		problem.setProperty("errors", errors);
-		problem.setProperty("timestamp", Instant.now());
 		return problem;
 	}
 
 	@ExceptionHandler(MethodArgumentTypeMismatchException.class)
 	public ProblemDetail handleTypeMismatch(MethodArgumentTypeMismatchException ex) {
-		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST,
-				"Parameter '%s' has invalid value '%s'".formatted(ex.getName(), ex.getValue()));
-		problem.setTitle("Invalid request parameter");
-		problem.setProperty("timestamp", Instant.now());
-		return problem;
+		return problem(HttpStatus.BAD_REQUEST, "Invalid request parameter",
+				"Parameter '%s' has invalid value '%s'".formatted(ex.getName(), ex.getValue()),
+				"bad-request");
 	}
 
 	@ExceptionHandler(BusinessRuleException.class)
 	public ProblemDetail handleBusinessRule(BusinessRuleException ex) {
-		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_ENTITY, ex.getMessage());
-		problem.setTitle("Business rule violation");
-		problem.setType(URI.create("https://api.payments.local/errors/business-rule"));
-		problem.setProperty("timestamp", Instant.now());
-		return problem;
+		return problem(HttpStatus.UNPROCESSABLE_ENTITY, "Business rule violation", ex.getMessage(), "business-rule");
 	}
 
 	@ExceptionHandler(ConflictException.class)
 	public ProblemDetail handleConflict(ConflictException ex) {
-		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
-		problem.setTitle("Conflict");
-		problem.setType(URI.create("https://api.payments.local/errors/conflict"));
-		problem.setProperty("timestamp", Instant.now());
-		return problem;
+		return problem(HttpStatus.CONFLICT, "Conflict", ex.getMessage(), "conflict");
 	}
 
 	@ExceptionHandler(BadRequestException.class)
 	public ProblemDetail handleBadRequest(BadRequestException ex) {
-		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, ex.getMessage());
-		problem.setTitle("Bad request");
-		problem.setType(URI.create("https://api.payments.local/errors/bad-request"));
-		problem.setProperty("timestamp", Instant.now());
-		return problem;
+		return problem(HttpStatus.BAD_REQUEST, "Bad request", ex.getMessage(), "bad-request");
 	}
 
 	@ExceptionHandler(MissingRequestHeaderException.class)
 	public ProblemDetail handleMissingHeader(MissingRequestHeaderException ex) {
-		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST,
-				"Required header '%s' is missing".formatted(ex.getHeaderName()));
-		problem.setTitle("Missing request header");
-		problem.setType(URI.create("https://api.payments.local/errors/bad-request"));
-		problem.setProperty("timestamp", Instant.now());
-		return problem;
+		return problem(HttpStatus.BAD_REQUEST, "Missing request header",
+				"Required header '%s' is missing".formatted(ex.getHeaderName()), "bad-request");
 	}
 
 	/**
@@ -105,12 +83,30 @@ public class GlobalExceptionHandler {
 	@ExceptionHandler(ObjectOptimisticLockingFailureException.class)
 	public ProblemDetail handleOptimisticLock(ObjectOptimisticLockingFailureException ex) {
 		log.warn("Optimistic lock conflict", ex);
-		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
-				"Resource was modified concurrently, please retry");
-		problem.setTitle("Concurrent modification");
-		problem.setType(URI.create("https://api.payments.local/errors/conflict"));
-		problem.setProperty("timestamp", Instant.now());
-		return problem;
+		return problem(HttpStatus.CONFLICT, "Concurrent modification",
+				"Resource was modified concurrently, please retry", "conflict");
+	}
+
+	/**
+	 * Не удалось взять пессимистичную блокировку: deadlock или lock timeout.
+	 * Транзакция откатилась, повтор безопасен (для перевода — с тем же Idempotency-Key).
+	 */
+	@ExceptionHandler(PessimisticLockingFailureException.class)
+	public ProblemDetail handlePessimisticLock(PessimisticLockingFailureException ex) {
+		log.warn("Pessimistic lock conflict", ex);
+		return problem(HttpStatus.CONFLICT, "Concurrent modification",
+				"Resource is locked by another transaction, please retry", "conflict");
+	}
+
+	/**
+	 * Битый JSON или неподдерживаемый формат тела запроса.
+	 * Детали парсера наружу не отдаём: они могут содержать имена полей и классов.
+	 */
+	@ExceptionHandler(HttpMessageNotReadableException.class)
+	public ProblemDetail handleUnreadableBody(HttpMessageNotReadableException ex) {
+		log.debug("Malformed request body", ex);
+		return problem(HttpStatus.BAD_REQUEST, "Malformed request body",
+				"Request body cannot be parsed", "bad-request");
 	}
 
 	/**
@@ -120,10 +116,18 @@ public class GlobalExceptionHandler {
 	@ExceptionHandler(DataIntegrityViolationException.class)
 	public ProblemDetail handleDataIntegrityViolation(DataIntegrityViolationException ex) {
 		log.warn("Data integrity violation", ex);
-		var problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
-				"Request conflicts with the current state of the resource");
-		problem.setTitle("Data conflict");
-		problem.setType(URI.create("https://api.payments.local/errors/conflict"));
+		return problem(HttpStatus.CONFLICT, "Data conflict",
+				"Request conflicts with the current state of the resource", "conflict");
+	}
+
+	/**
+	 * Единая точка сборки ProblemDetail: status/title/detail/type + timestamp.
+	 * type — стабильный URI, по которому клиент может различать ошибки программно.
+	 */
+	private static ProblemDetail problem(HttpStatus status, String title, String detail, String type) {
+		var problem = ProblemDetail.forStatusAndDetail(status, detail);
+		problem.setTitle(title);
+		problem.setType(URI.create("https://api.payments.local/errors/" + type));
 		problem.setProperty("timestamp", Instant.now());
 		return problem;
 	}
