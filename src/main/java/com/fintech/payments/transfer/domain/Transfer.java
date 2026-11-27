@@ -54,6 +54,13 @@ public class Transfer {
 	@Column(name = "description", length = 255)
 	private String description;
 
+	/**
+	 * Причина текущего статуса: текст ошибки исполнения для FAILED
+	 * или сработавшее правило антифрода для REJECTED. Для остальных статусов null.
+	 */
+	@Column(name = "status_reason", length = 500)
+	private String statusReason;
+
 	@Version
 	@Column(name = "version", nullable = false)
 	private long version;
@@ -80,8 +87,28 @@ public class Transfer {
 		this.status = TransferStatus.COMPLETED;
 	}
 
-	public void markFailed() {
+	/**
+	 * MANUAL_REVIEW: автоматических правил недостаточно, деньги не двигались.
+	 */
+	public void markUnderReview() {
+		this.status = TransferStatus.FRAUD_CHECK;
+	}
+
+	/**
+	 * REJECT: антифрод отклонил перевод, деньги не двигались.
+	 */
+	public void reject(String reason) {
+		this.status = TransferStatus.REJECTED;
+		this.statusReason = truncate(reason);
+	}
+
+	/**
+	 * FAILED: исполнение одобренного перевода не удалось
+	 * (например, на счёте уже нет денег).
+	 */
+	public void markFailed(String reason) {
 		this.status = TransferStatus.FAILED;
+		this.statusReason = truncate(reason);
 	}
 
 	@PrePersist
@@ -97,6 +124,17 @@ public class Transfer {
 	@PreUpdate
 	void onUpdate() {
 		updatedAt = Instant.now();
+	}
+
+	/**
+	 * Причина пишется в varchar(500). Обрезаем заранее, чтобы длинное сообщение
+	 * об ошибке не уронило UPDATE на уровне БД.
+	 */
+	private static String truncate(String reason) {
+		if (reason == null || reason.length() <= 500) {
+			return reason;
+		}
+		return reason.substring(0, 500);
 	}
 
 	@Override

@@ -22,7 +22,10 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -42,11 +45,11 @@ class TransferExecutionServiceTest {
 	private TransferExecutionService transferExecutionService;
 
 	@Test
-	void execute_movesMoneyAndCompletesTransfer() {
+	void execute_locksTransferRowThenAccountsAndCompletesTransfer() {
 		var transfer = transfer(SMALL_ID, LARGE_ID, "100.00", TransferStatus.PENDING);
 		var source = account(SMALL_ID, "1000.00");
 		var target = account(LARGE_ID, "0.00");
-		givenTransfer(transfer);
+		givenTransferForUpdate(transfer);
 		givenLockedAccounts(source, target);
 
 		transferExecutionService.execute(transfer.getId());
@@ -54,13 +57,20 @@ class TransferExecutionServiceTest {
 		assertThat(source.getBalance()).isEqualByComparingTo("900.00");
 		assertThat(target.getBalance()).isEqualByComparingTo("100.00");
 		assertThat(transfer.getStatus()).isEqualTo(TransferStatus.COMPLETED);
+
+		// Строка перевода блокируется раньше счетов: повторная доставка события
+		// не сможет применить деньги параллельно.
+		InOrder inOrder = inOrder(transferRepository, accountRepository);
+		inOrder.verify(transferRepository).findByIdForUpdate(transfer.getId());
+		inOrder.verify(accountRepository).findByIdForUpdate(SMALL_ID);
+		inOrder.verify(accountRepository).findByIdForUpdate(LARGE_ID);
 	}
 
 	@Test
 	void execute_locksAccountsInUuidOrderRegardlessOfTransferDirection() {
 		// Перевод идёт от большего UUID к меньшему: блокировка всё равно начинается с меньшего.
 		var transfer = transfer(LARGE_ID, SMALL_ID, "10.00", TransferStatus.PENDING);
-		givenTransfer(transfer);
+		givenTransferForUpdate(transfer);
 		givenLockedAccounts(account(LARGE_ID, "100.00"), account(SMALL_ID, "0.00"));
 
 		transferExecutionService.execute(transfer.getId());
@@ -75,7 +85,7 @@ class TransferExecutionServiceTest {
 		var transfer = transfer(SMALL_ID, LARGE_ID, "100.00", TransferStatus.PENDING);
 		var source = account(SMALL_ID, "50.00");
 		var target = account(LARGE_ID, "0.00");
-		givenTransfer(transfer);
+		givenTransferForUpdate(transfer);
 		givenLockedAccounts(source, target);
 
 		assertThatThrownBy(() -> transferExecutionService.execute(transfer.getId()))
@@ -90,11 +100,59 @@ class TransferExecutionServiceTest {
 	@Test
 	void execute_doesNothingForAlreadyCompletedTransfer() {
 		var transfer = transfer(SMALL_ID, LARGE_ID, "100.00", TransferStatus.COMPLETED);
-		givenTransfer(transfer);
+		givenTransferForUpdate(transfer);
 
 		transferExecutionService.execute(transfer.getId());
 
 		verifyNoInteractions(accountRepository);
+	}
+
+	@Test
+	void execute_throwsForRejectedTransfer() {
+		var transfer = transfer(SMALL_ID, LARGE_ID, "100.00", TransferStatus.REJECTED);
+		givenTransferForUpdate(transfer);
+
+		assertThatThrownBy(() -> transferExecutionService.execute(transfer.getId()))
+				.isInstanceOf(BusinessRuleException.class)
+				.hasMessageContaining("cannot be executed");
+
+		verifyNoInteractions(accountRepository);
+	}
+
+	@Test
+	void validateAccounts_readsWithoutPessimisticLocks() {
+		var source = account(SMALL_ID, "1000.00");
+		var target = account(LARGE_ID, "0.00");
+		when(accountRepository.findById(SMALL_ID)).thenReturn(Optional.of(source));
+		when(accountRepository.findById(LARGE_ID)).thenReturn(Optional.of(target));
+
+		var accounts = transferExecutionService.validateAccounts(SMALL_ID, LARGE_ID);
+
+		assertThat(accounts.source()).isSameAs(source);
+		assertThat(accounts.target()).isSameAs(target);
+		// При создании перевода деньги не двигаются, блокировки не нужны.
+		verify(accountRepository, never()).findByIdForUpdate(any());
+	}
+
+	@Test
+	void validateAccounts_throwsWhenSameAccount() {
+		var id = UUID.randomUUID();
+
+		assertThatThrownBy(() -> transferExecutionService.validateAccounts(id, id))
+				.isInstanceOf(BusinessRuleException.class)
+				.hasMessageContaining("must differ");
+
+		verifyNoInteractions(accountRepository);
+	}
+
+	@Test
+	void validateAccounts_throwsWhenCurrenciesDiffer() {
+		when(accountRepository.findById(SMALL_ID)).thenReturn(Optional.of(account(SMALL_ID, "1000.00", "RUB")));
+		when(accountRepository.findById(LARGE_ID)).thenReturn(Optional.of(account(LARGE_ID, "0.00", "USD")));
+
+		assertThatThrownBy(() -> transferExecutionService.validateAccounts(SMALL_ID, LARGE_ID))
+				.isInstanceOf(BusinessRuleException.class)
+				.hasMessageContaining("Currency mismatch");
 	}
 
 	@Test
@@ -134,7 +192,7 @@ class TransferExecutionServiceTest {
 		var target = account(LARGE_ID, "0.00");
 
 		assertThatThrownBy(() -> transferExecutionService.apply(
-				transfer, new TransferExecutionService.LockedAccounts(source, target)))
+				transfer, new TransferExecutionService.TransferAccounts(source, target)))
 				.isInstanceOf(BusinessRuleException.class)
 				.hasMessageContaining("cannot be applied");
 
@@ -142,8 +200,8 @@ class TransferExecutionServiceTest {
 		assertThat(target.getBalance()).isEqualByComparingTo("0.00");
 	}
 
-	private void givenTransfer(Transfer transfer) {
-		when(transferRepository.findById(transfer.getId())).thenReturn(Optional.of(transfer));
+	private void givenTransferForUpdate(Transfer transfer) {
+		when(transferRepository.findByIdForUpdate(transfer.getId())).thenReturn(Optional.of(transfer));
 	}
 
 	private void givenLockedAccounts(Account first, Account second) {

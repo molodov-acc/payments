@@ -30,7 +30,6 @@ import org.springframework.context.ApplicationEventPublisher;
 
 import java.math.BigDecimal;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -39,7 +38,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -49,6 +47,7 @@ import static org.mockito.Mockito.when;
 class TransferServiceTest {
 
 	private static final String IDEMPOTENCY_KEY = "transfer-key-0001";
+	private static final Instant CREATED_AT = Instant.parse("2026-11-28T10:00:00Z");
 
 	@Mock
 	private TransferRepository transferRepository;
@@ -81,33 +80,32 @@ class TransferServiceTest {
 	}
 
 	@Test
-	void create_locksAccountsAppliesTransferAndStoresIdempotencyRecord() {
+	void create_registersPendingTransferAndPublishesEvent() {
 		var source = account("RUB", AccountStatus.ACTIVE);
 		var target = account("RUB", AccountStatus.ACTIVE);
-		var locked = new TransferExecutionService.LockedAccounts(source, target);
-		var savedStatuses = new ArrayList<TransferStatus>();
+		var accounts = new TransferExecutionService.TransferAccounts(source, target);
 		when(idempotencyService.findByKey(IDEMPOTENCY_KEY)).thenReturn(Optional.empty());
-		when(transferExecutionService.lockAndValidateAccounts(source.getId(), target.getId()))
-				.thenReturn(locked);
+		when(transferExecutionService.validateAccounts(source.getId(), target.getId()))
+				.thenReturn(accounts);
 		when(transferRepository.save(any(Transfer.class))).thenAnswer(invocation -> {
 			var transfer = invocation.getArgument(0, Transfer.class);
-			savedStatuses.add(transfer.getStatus());
+			transfer.setId(UUID.randomUUID());
+			transfer.setCreatedAt(CREATED_AT);
 			return transfer;
 		});
-		doAnswer(invocation -> {
-			invocation.getArgument(0, Transfer.class).complete();
-			return null;
-		}).when(transferExecutionService).apply(any(Transfer.class), eq(locked));
 
 		var result = transferService.create(IDEMPOTENCY_KEY,
 				new CreateTransferRequest(source.getId(), target.getId(), new BigDecimal("100"), " rent "));
 
 		assertThat(result.replayed()).isFalse();
-		assertThat(result.response().status()).isEqualTo(TransferStatus.COMPLETED);
+		assertThat(result.response().status()).isEqualTo(TransferStatus.PENDING);
 		assertThat(result.response().currency()).isEqualTo("RUB");
 		assertThat(result.response().amount()).isEqualByComparingTo("100.00");
 		assertThat(result.response().description()).isEqualTo("rent");
-		assertThat(savedStatuses).containsExactly(TransferStatus.PENDING);
+		assertThat(result.response().statusReason()).isNull();
+
+		// Деньги при создании не двигаются: исполнение — забота антифрод-консьюмера.
+		verify(transferExecutionService, never()).apply(any(), any());
 
 		var eventCaptor = ArgumentCaptor.forClass(TransferInitiatedEvent.class);
 		verify(eventPublisher).publishEvent(eventCaptor.capture());
@@ -116,12 +114,11 @@ class TransferServiceTest {
 		assertThat(eventCaptor.getValue().toAccountId()).isEqualTo(target.getId());
 		assertThat(eventCaptor.getValue().amount()).isEqualByComparingTo("100.00");
 		assertThat(eventCaptor.getValue().currency()).isEqualTo("RUB");
-		assertThat(eventCaptor.getValue().occurredAt()).isNotNull();
+		assertThat(eventCaptor.getValue().occurredAt()).isEqualTo(CREATED_AT);
 
 		InOrder inOrder = inOrder(transferExecutionService, transferRepository);
-		inOrder.verify(transferExecutionService).lockAndValidateAccounts(source.getId(), target.getId());
+		inOrder.verify(transferExecutionService).validateAccounts(source.getId(), target.getId());
 		inOrder.verify(transferRepository).save(any(Transfer.class));
-		inOrder.verify(transferExecutionService).apply(any(Transfer.class), eq(locked));
 		verify(idempotencyService).storeCompleted(
 				eq(IDEMPOTENCY_KEY), anyString(), eq(201), anyString(), any());
 	}
@@ -132,7 +129,7 @@ class TransferServiceTest {
 		var target = account("RUB", AccountStatus.ACTIVE);
 		var storedResponse = new TransferResponse(
 				UUID.randomUUID(), source.getId(), target.getId(), new BigDecimal("100.00"),
-				"RUB", TransferStatus.PENDING, "rent", Instant.parse("2026-11-28T10:00:00Z"));
+				"RUB", TransferStatus.PENDING, "rent", null, Instant.parse("2026-11-28T10:00:00Z"));
 		var hash = RequestHasher.sha256("%s|%s|%s|%s".formatted(
 				source.getId(), target.getId(), "100.00", "rent"));
 		var record = IdempotencyRecord.completed(
@@ -170,11 +167,11 @@ class TransferServiceTest {
 	}
 
 	@Test
-	void create_doesNotSaveTransferWhenAccountsCannotBeLocked() {
+	void create_doesNotSaveTransferWhenAccountsCannotBeValidated() {
 		var source = account("RUB", AccountStatus.ACTIVE);
 		var target = account("RUB", AccountStatus.ACTIVE);
 		when(idempotencyService.findByKey(IDEMPOTENCY_KEY)).thenReturn(Optional.empty());
-		when(transferExecutionService.lockAndValidateAccounts(source.getId(), target.getId()))
+		when(transferExecutionService.validateAccounts(source.getId(), target.getId()))
 				.thenThrow(new BusinessRuleException("Source account is not active"));
 
 		assertThatThrownBy(() -> transferService.create(IDEMPOTENCY_KEY,
@@ -183,7 +180,6 @@ class TransferServiceTest {
 				.hasMessageContaining("not active");
 
 		verify(transferRepository, never()).save(any());
-		verify(transferExecutionService, never()).apply(any(), any());
 		verify(eventPublisher, never()).publishEvent(any(TransferInitiatedEvent.class));
 	}
 

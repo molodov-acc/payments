@@ -1,0 +1,84 @@
+databaseChangeLog:
+  # Решение антифрода фиксируется отдельной строкой на перевод.
+  # UNIQUE(transfer_id) — это и есть идемпотентность обработки события:
+  # повторная доставка из Kafka не создаст второе решение.
+  - changeSet:
+      id: 003-create-fraud-checks
+      author: molodov
+      changes:
+        - createTable:
+            tableName: fraud_checks
+            columns:
+              - column:
+                  name: id
+                  type: uuid
+                  defaultValueComputed: gen_random_uuid()
+                  constraints:
+                    primaryKey: true
+                    primaryKeyName: pk_fraud_checks
+                    nullable: false
+              - column:
+                  name: transfer_id
+                  type: uuid
+                  constraints:
+                    nullable: false
+              - column:
+                  name: decision
+                  type: varchar(20)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: reason
+                  type: varchar(500)
+                  constraints:
+                    nullable: false
+              # Сколько переводов этого счёта попало в окно velocity на момент решения.
+              # Храним для аудита: по одному reason не восстановить картину.
+              - column:
+                  name: velocity_count
+                  type: bigint
+                  defaultValueNumeric: 0
+                  constraints:
+                    nullable: false
+              - column:
+                  name: created_at
+                  type: timestamptz
+                  defaultValueComputed: now()
+                  constraints:
+                    nullable: false
+        - addUniqueConstraint:
+            tableName: fraud_checks
+            columnNames: transfer_id
+            constraintName: uq_fraud_checks_transfer
+        - addForeignKeyConstraint:
+            baseTableName: fraud_checks
+            baseColumnNames: transfer_id
+            constraintName: fk_fraud_checks_transfer
+            referencedTableName: transfers
+            referencedColumnNames: id
+        - sql:
+            sql: ALTER TABLE fraud_checks ADD CONSTRAINT chk_fraud_checks_decision CHECK (decision IN ('APPROVE', 'REJECT', 'MANUAL_REVIEW'))
+        # Очередь ручного разбора: "покажи все MANUAL_REVIEW за период".
+        - createIndex:
+            tableName: fraud_checks
+            indexName: idx_fraud_checks_decision_created_at
+            columns:
+              - column:
+                  name: decision
+              - column:
+                  name: created_at
+        # Причина текущего статуса перевода: ошибка исполнения (FAILED)
+        # или решение антифрода (REJECTED). Дублирует fraud_checks.reason осознанно:
+        # статус перевода должен читаться без join'а.
+        - addColumn:
+            tableName: transfers
+            columns:
+              - column:
+                  name: status_reason
+                  type: varchar(500)
+      rollback:
+        - dropTable:
+            tableName: fraud_checks
+        - dropColumn:
+            tableName: transfers
+            columnName: status_reason

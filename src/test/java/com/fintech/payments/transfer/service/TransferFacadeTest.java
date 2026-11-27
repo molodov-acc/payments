@@ -38,7 +38,7 @@ class TransferFacadeTest {
 		var replay = new TransferCreationResult(
 				new TransferResponse(UUID.randomUUID(), request.fromAccountId(), request.toAccountId(),
 						new BigDecimal("10.00"), "RUB", com.fintech.payments.transfer.domain.TransferStatus.PENDING,
-						null, null),
+						null, null, null),
 				true);
 		var race = new DataIntegrityViolationException("insert failed",
 				new RuntimeException("duplicate key value violates unique constraint \"uq_idempotency_keys_request_key\""));
@@ -69,7 +69,7 @@ class TransferFacadeTest {
 		var id = UUID.randomUUID();
 		when(transferService.getById(id)).thenReturn(
 				new TransferResponse(id, UUID.randomUUID(), UUID.randomUUID(), new BigDecimal("10.00"),
-						"RUB", com.fintech.payments.transfer.domain.TransferStatus.PENDING, null, null));
+						"RUB", com.fintech.payments.transfer.domain.TransferStatus.PENDING, null, null, null));
 
 		assertThat(transferFacade.getById(id).id()).isEqualTo(id);
 	}

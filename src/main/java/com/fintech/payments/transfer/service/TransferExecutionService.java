@@ -18,6 +18,7 @@ import java.util.stream.Stream;
 
 /**
  * Исполнение перевода: списание и зачисление денег.
+ * Вызывается только после решения антифрода APPROVE.
  * Обязательно выполняется в транзакции и только с пессимистичными блокировками.
  */
 @Service
@@ -28,10 +29,27 @@ public class TransferExecutionService {
 	private final AccountRepository accountRepository;
 
 	/**
-	 * Пара заблокированных счетов. source/target восстановлены по направлению перевода,
+	 * Пара счетов перевода. source/target восстановлены по направлению перевода,
 	 * хотя сами блокировки брались в детерминированном порядке ID.
 	 */
-	public record LockedAccounts(Account source, Account target) {
+	public record TransferAccounts(Account source, Account target) {
+	}
+
+	/**
+	 * Проверки без блокировок — для создания перевода, когда деньги ещё не двигаются.
+	 * Между созданием и исполнением счёт может измениться, поэтому исполнение
+	 * повторно валидирует пару уже под PESSIMISTIC_WRITE (lockAndValidateAccounts).
+	 */
+	public TransferAccounts validateAccounts(UUID fromAccountId, UUID toAccountId) {
+		if (fromAccountId.equals(toAccountId)) {
+			throw new BusinessRuleException("Source and destination accounts must differ");
+		}
+		var source = accountRepository.findById(fromAccountId)
+				.orElseThrow(() -> new ResourceNotFoundException("Account %s not found".formatted(fromAccountId)));
+		var target = accountRepository.findById(toAccountId)
+				.orElseThrow(() -> new ResourceNotFoundException("Account %s not found".formatted(toAccountId)));
+		validatePair(source, target);
+		return new TransferAccounts(source, target);
 	}
 
 	/**
@@ -40,7 +58,7 @@ public class TransferExecutionService {
 	 * транзакции выстраиваются в очередь и не провоцируют deadlock.
 	 */
 	@Transactional
-	public LockedAccounts lockAndValidateAccounts(UUID fromAccountId, UUID toAccountId) {
+	public TransferAccounts lockAndValidateAccounts(UUID fromAccountId, UUID toAccountId) {
 		if (fromAccountId.equals(toAccountId)) {
 			throw new BusinessRuleException("Source and destination accounts must differ");
 		}
@@ -60,17 +78,15 @@ public class TransferExecutionService {
 		var source = fromAccountId.equals(first.getId()) ? first : second;
 		var target = source == first ? second : first;
 
-		validateAccounts(source, target);
-		return new LockedAccounts(source, target);
+		validatePair(source, target);
+		return new TransferAccounts(source, target);
 	}
 
 	/**
 	 * Двигает деньги по уже заблокированным счетам и завершает перевод.
-	 * Отдельный шаг нужен, чтобы создание перевода и его исполнение использовали
-	 * одни и те же блокировки, взятые до первого чтения счетов.
 	 */
 	@Transactional
-	public void apply(Transfer transfer, LockedAccounts accounts) {
+	public void apply(Transfer transfer, TransferAccounts accounts) {
 		if (transfer.getStatus() != TransferStatus.PENDING) {
 			throw new BusinessRuleException(
 					"Transfer %s cannot be applied in status %s".formatted(transfer.getId(), transfer.getStatus()));
@@ -88,13 +104,16 @@ public class TransferExecutionService {
 	}
 
 	/**
-	 * Идемпотентное исполнение перевода по id — для асинхронных сценариев
-	 * (в Шаге 7 вызов переедет в антифрод-консьюмер после решения APPROVE).
+	 * Идемпотентное исполнение перевода по id — вызывается антифрод-консьюмером после APPROVE.
 	 * Повторный вызов для уже COMPLETED перевода — no-op.
+	 *
+	 * Строка перевода блокируется первой: повторная доставка события или два консьюмера
+	 * после rebalance не смогут применить один перевод дважды. Повторная попытка после
+	 * неудачи (Kafka retry) увидит актуальный статус, а не устаревшую копию из кэша.
 	 */
 	@Transactional
 	public void execute(UUID transferId) {
-		var transfer = transferRepository.findById(transferId)
+		var transfer = transferRepository.findByIdForUpdate(transferId)
 				.orElseThrow(() -> new ResourceNotFoundException("Transfer %s not found".formatted(transferId)));
 
 		if (transfer.getStatus() == TransferStatus.COMPLETED) {
@@ -114,7 +133,7 @@ public class TransferExecutionService {
 				.orElseThrow(() -> new ResourceNotFoundException("Account %s not found".formatted(id)));
 	}
 
-	private static void validateAccounts(Account source, Account target) {
+	private static void validatePair(Account source, Account target) {
 		if (source.getStatus() != AccountStatus.ACTIVE) {
 			throw new BusinessRuleException("Source account %s is not active".formatted(source.getId()));
 		}

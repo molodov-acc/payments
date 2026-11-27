@@ -15,3 +15,7 @@ databaseChangeLog:
   - include:
       file: changes/002-create-transfers.yaml
       relativeToChangelogFile: true
+
+  - include:
+      file: changes/003-create-fraud-checks.yaml
+      relativeToChangelogFile: true

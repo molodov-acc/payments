@@ -21,7 +21,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.RoundingMode;
-import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -37,8 +36,10 @@ public class TransferService {
 	private final ApplicationEventPublisher eventPublisher;
 
 	/**
-	 * Создаёт перевод: блокирует счета, двигает деньги и сохраняет ответ для идемпотентности.
-	 * Блокировки берутся до создания перевода, чтобы не читать счета в обход блокировки.
+	 * Создаёт перевод и публикует событие для антифрод-проверки.
+	 * Деньги на этом шаге НЕ двигаются: списание/зачисление выполнит
+	 * антифрод-консьюмер после решения APPROVE. Поэтому счета проверяются
+	 * без блокировок — актуальность повторно проверяется перед списанием.
 	 */
 	@Transactional
 	public TransferCreationResult create(String idempotencyKey, CreateTransferRequest request) {
@@ -50,10 +51,7 @@ public class TransferService {
 			return replay(existing.get(), requestHash);
 		}
 
-		// Счета блокируются до любых чтений в этой транзакции. Если прочитать их сначала
-		// обычным findById, в persistence context останется копия со старой @Version,
-		// и последующий UPDATE упадёт с ObjectOptimisticLockingFailureException.
-		var accounts = transferExecutionService.lockAndValidateAccounts(
+		var accounts = transferExecutionService.validateAccounts(
 				request.fromAccountId(), request.toAccountId());
 
 		var amount = request.amount().setScale(2, RoundingMode.UNNECESSARY);
@@ -66,10 +64,6 @@ public class TransferService {
 		);
 		transferRepository.save(transfer);
 
-		// Движение денег в той же транзакции: перевод, балансы и запись идемпотентности
-		// коммитятся атомарно. В Шаге 7 вызов переедет в антифрод-консьюмер (после APPROVE).
-		transferExecutionService.apply(transfer, accounts);
-
 		// Событие уйдёт в Kafka только после успешного коммита (AFTER_COMMIT):
 		// откат БД не должен порождать событие о несуществующем переводе.
 		eventPublisher.publishEvent(new TransferInitiatedEvent(
@@ -78,7 +72,7 @@ public class TransferService {
 				transfer.getToAccountId(),
 				transfer.getAmount(),
 				transfer.getCurrency(),
-				Instant.now()
+				transfer.getCreatedAt()
 		));
 
 		var response = transferMapper.toResponse(transfer);

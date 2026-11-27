@@ -38,11 +38,37 @@ spring:
         max.in.flight.requests.per.connection: 5
         # Не тащим Java-класс в заголовки: контракт события — это JSON, а не FQCN.
         spring.json.add.type.headers: false
+    consumer:
+      # Группа антифрода. Один и тот же перевод обрабатывает только один консьюмер группы.
+      group-id: ${KAFKA_FRAUD_CONSUMER_GROUP:payments-fraud-check}
+      # Новая группа читает только новые события; старые переводы уже обработаны.
+      auto-offset-reset: latest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      # JsonDeserializer получает тип из конфигурации, а не из заголовков:
+      # продюсер их не пишет (spring.json.add.type.headers=false).
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        spring.json.value.default.type: com.fintech.payments.transfer.event.TransferInitiatedEvent
+        spring.json.use.type.headers: false
+        spring.json.trusted.packages: com.fintech.payments
+    listener:
+      # Смещение коммитится после успешной обработки каждого сообщения,
+      # а не всей пачки из poll(): упавшее сообщение будет доставлено повторно.
+      ack-mode: record
 
 app:
   kafka:
     topics:
       transfer-initiated: ${KAFKA_TOPIC_TRANSFER_INITIATED:transfer.initiated}
+  fraud:
+    # Окно velocity-правила: сколько переводов счёт может инициировать за период.
+    velocity-window: ${FRAUD_VELOCITY_WINDOW:PT5M}
+    # Пороги считают текущий перевод в том числе: 6-й перевод за окно уйдёт на разбор.
+    velocity-review-threshold: ${FRAUD_VELOCITY_REVIEW_THRESHOLD:5}
+    velocity-reject-threshold: ${FRAUD_VELOCITY_REJECT_THRESHOLD:10}
+    # Сумма от 100 000 — ручной разбор, от 1 000 000 — автоматический отказ.
+    review-amount-threshold: ${FRAUD_REVIEW_AMOUNT:100000.00}
+    reject-amount-threshold: ${FRAUD_REJECT_AMOUNT:1000000.00}
 
 server:
   port: 8080
