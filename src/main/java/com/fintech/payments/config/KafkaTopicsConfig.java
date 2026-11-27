@@ -21,4 +21,17 @@ public class KafkaTopicsConfig {
 				.replicas(1)
 				.build();
 	}
+
+	/**
+	 * То же число партиций, что у исходного топика: ключ DLT-записи — transferId,
+	 * поэтому продюсер отправит копию в ту же по номеру партицию, что и оригинал.
+	 * Порядок событий одного перевода сохраняется и в DLT.
+	 */
+	@Bean
+	public NewTopic transferInitiatedDltTopic(KafkaTopicsProperties topics) {
+		return TopicBuilder.name(topics.transferInitiatedDlt())
+				.partitions(3)
+				.replicas(1)
+				.build();
+	}
 }

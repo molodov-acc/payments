@@ -44,10 +44,14 @@ spring:
       # Новая группа читает только новые события; старые переводы уже обработаны.
       auto-offset-reset: latest
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
-      # JsonDeserializer получает тип из конфигурации, а не из заголовков:
-      # продюсер их не пишет (spring.json.add.type.headers=false).
-      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      # ErrorHandlingDeserializer — прослойка вокруг реального десериализатора.
+      # Битый JSON не роняет poll() и не блокирует партицию: запись приходит
+      # в обработчик ошибок с заголовком SerializationException и уходит в DLT.
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
       properties:
+        # Реальный десериализатор (делегат). Тип события известен из конфигурации,
+        # а не из заголовков: продюсер их не пишет (spring.json.add.type.headers=false).
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JsonDeserializer
         spring.json.value.default.type: com.fintech.payments.transfer.event.TransferInitiatedEvent
         spring.json.use.type.headers: false
         spring.json.trusted.packages: com.fintech.payments
@@ -60,6 +64,14 @@ app:
   kafka:
     topics:
       transfer-initiated: ${KAFKA_TOPIC_TRANSFER_INITIATED:transfer.initiated}
+      # Копии сообщений, которые не удалось обработать после всех повторов.
+      transfer-initiated-dlt: ${KAFKA_TOPIC_TRANSFER_INITIATED_DLT:transfer.initiated.DLT}
+    retry:
+      # Три повтора после первой неудачной попытки: паузы 1s -> 2s -> 4s.
+      # Общее время «болезни» партиции — около 7 секунд, дальше сообщение уходит в DLT.
+      max-retries: ${KAFKA_RETRY_MAX_RETRIES:3}
+      initial-interval: ${KAFKA_RETRY_INITIAL_INTERVAL:1s}
+      multiplier: ${KAFKA_RETRY_MULTIPLIER:2.0}
   fraud:
     # Окно velocity-правила: сколько переводов счёт может инициировать за период.
     velocity-window: ${FRAUD_VELOCITY_WINDOW:PT5M}

@@ -64,6 +64,53 @@ docker compose ps
 `POST` с тем же `Idempotency-Key` возвращает сохранённый снимок ответа (200);
 актуальный статус читается через `GET /api/v1/transfers/{id}`.
 
+## Ошибки, повторы и DLT
+
+Если обработка сообщения падает, консьюмер повторяет попытку с экспоненциальной паузой:
+
+| Попытка | Пауза перед попыткой |
+|---|---|
+| 1 | — |
+| 2 | 1s |
+| 3 | 2s |
+| 4 | 4s |
+| — | после исчерпания повторов сообщение уходит в `transfer.initiated.DLT` |
+
+Всего 4 попытки (около 7 секунд). Пока идут повторы, партиция «стоит»: этот перевод
+и всё, что попадёт в ту же партицию, ждут. Для переводов это осознанный компромисс —
+порядок событий важнее пропускной способности (альтернатива — `@RetryableTopic`
+с отдельными retry-топиками).
+
+Ретраятся временные сбои: недоступность БД, таймаут или deadlock блокировок.
+`ResourceNotFoundException` не ретраится: «перевод не найден» не станет правдой через
+7 секунд, поэтому сообщение сразу уходит в DLT.
+
+DLT-запись публикует `DeadLetterPublishingRecoverer` в топик с тем же числом партиций;
+ключ — `transferId`, поэтому партиция та же, что у оригинала. В заголовках:
+`kafka_dlt-original-topic`, `kafka_dlt-original-partition`, `kafka_dlt-original-offset`,
+`kafka_dlt-original-consumer-group`, `kafka_dlt-exception-*`. Offset коммитится только
+после успешной публикации в DLT — сообщение не теряется молча.
+
+Битый JSON обрабатывается отдельно: `ErrorHandlingDeserializer` не роняет `poll()`,
+а превращает ошибку в обычную ошибку записи. В DLT уезжают **исходные байты**
+(отдельный шаблон с `ByteArraySerializer`), а партиция продолжает обрабатывать
+следующие сообщения.
+
+Посмотреть содержимое DLT:
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic transfer.initiated.DLT \
+  --from-beginning --property print.key=true --property print.headers=true
+```
+
+| Переменная | По умолчанию | Смысл |
+|---|---|---|
+| `KAFKA_TOPIC_TRANSFER_INITIATED_DLT` | `transfer.initiated.DLT` | топик мёртвых писем |
+| `KAFKA_RETRY_MAX_RETRIES` | `3` | повторов после первой попытки |
+| `KAFKA_RETRY_INITIAL_INTERVAL` | `1s` | первая пауза |
+| `KAFKA_RETRY_MULTIPLIER` | `2.0` | множитель паузы |
+
 ## Антифрод-правила
 
 | Правило | Порог по умолчанию | Настройка |
@@ -103,6 +150,7 @@ ZooKeeper не используется. Автосоздание топиков
 | Топик | Продюсер | Консьюмер |
 |---|---|---|
 | `transfer.initiated` | `TransferEventPublisher` (после коммита БД) | `FraudCheckConsumer`, группа `payments-fraud-check` |
+| `transfer.initiated.DLT` | `DeadLetterPublishingRecoverer` (после исчерпания повторов) | пока нет: разбор вручную через Kafka UI / console consumer |
 
 ## Структура пакетов
 

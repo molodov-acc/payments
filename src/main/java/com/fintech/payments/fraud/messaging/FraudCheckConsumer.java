@@ -15,6 +15,9 @@ import org.springframework.stereotype.Component;
  * Группа, десериализатор и доверенные пакеты заданы в application.yaml:
  * spring.kafka.consumer.*. Тип события объявлен через spring.json.value.default.type,
  * потому что продюсер не пишет в сообщения FQCN (контракт — чистый JSON).
+ *
+ * Ошибки обрабатывает политика из KafkaErrorHandlingConfig: до трёх повторов
+ * с паузами 1s/2s/4s, затем публикация в transfer.initiated.DLT.
  */
 @Slf4j
 @Component

@@ -29,7 +29,8 @@ class TransferEventPublisherTest {
 
 	@BeforeEach
 	void setUp() {
-		publisher = new TransferEventPublisher(kafkaTemplate, new KafkaTopicsProperties(TOPIC));
+		publisher = new TransferEventPublisher(kafkaTemplate,
+				new KafkaTopicsProperties(TOPIC, TOPIC + ".DLT"));
 	}
 
 	@Test
