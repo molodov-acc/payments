@@ -205,6 +205,27 @@ curl -s localhost:8080/actuator/metrics/payments.transfer.requests
 - метрика DLT инкрементится после успешной публикации копии, а не после исчерпания
   повторов, поэтому счётчик не врёт при сбое самого DLT.
 
+## Health probes
+
+```bash
+curl -s localhost:8080/actuator/health/liveness
+curl -s localhost:8080/actuator/health/readiness
+```
+
+| Проба | Что проверяет | Зачем так |
+|---|---|---|
+| `liveness` | только `livenessState` (процесс жив) | DOWN -> оркестратор перезапускает под. Внешние системы сюда не входят: иначе сбой БД вызывал бы шторм рестартов |
+| `readiness` | `readinessState` + `db` + `kafka` | DOWN -> под убирают из балансировки. Без БД перевод не создать, без Kafka событие после коммита потеряется (at-most-once) |
+
+Kafka-индикатор собственный (`observability/health`): в Boot 3.5.16 встроенного нет.
+Он делает `AdminClient.describeCluster()` с таймаутом 2s, клиент создаётся один раз;
+адрес брокера берётся из `KafkaAdmin` (Boot применяет к нему `KafkaConnectionDetails`),
+поэтому в Testcontainers-тестах проба смотрит в контейнер, а не в `localhost:9092`.
+
+`/actuator/health` отдаёт детали (`show-details: always`) — удобно локально.
+В проде это внутренний эндпоинт: снаружи его закрывают или ставят `when-authorized`,
+иначе видны хосты БД и брокера.
+
 ## Антифрод-правила
 
 | Правило | Порог по умолчанию | Настройка |

@@ -102,6 +102,20 @@ management:
   endpoint:
     health:
       show-details: always
+      # /actuator/health/liveness и /actuator/health/readiness.
+      # В Kubernetes Boot включает их сам, но явный флаг делает поведение одинаковым
+      # локально, в Docker и в кластере.
+      probes:
+        enabled: true
+      group:
+        # Liveness — «жив ли процесс». Внешние зависимости сюда НЕ входят:
+        # иначе недоступность БД/Kafka приводила бы к рестарту пода и шторму рестартов.
+        liveness:
+          include: livenessState
+        # Readiness — «можно ли давать трафик»: без БД перевод не создать,
+        # без Kafka событие после коммита некуда отправить (at-most-once).
+        readiness:
+          include: readinessState,db,kafka
 
 logging:
   level:
