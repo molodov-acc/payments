@@ -4,15 +4,21 @@ import org.junit.jupiter.api.Test;
 import org.springframework.core.MethodParameter;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.validation.MapBindingResult;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.net.URI;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -81,6 +87,39 @@ class GlobalExceptionHandlerTest {
 
 		assertProblem(problem, HttpStatus.CONFLICT, "Data conflict", "conflict");
 		assertThat(problem.getDetail()).doesNotContain("duplicate key");
+	}
+
+	@Test
+	void unsupportedMethodIsMappedTo405() {
+		var problem = handler.handleMethodNotSupported(
+				new HttpRequestMethodNotSupportedException("PUT", List.of("GET", "POST")));
+
+		assertProblem(problem, HttpStatus.METHOD_NOT_ALLOWED, "Method not allowed", "method-not-allowed");
+		assertThat(problem.getDetail())
+				.contains("PUT")
+				.contains("GET")
+				.contains("POST");
+	}
+
+	@Test
+	void unsupportedMediaTypeIsMappedTo415() {
+		var problem = handler.handleUnsupportedMediaType(
+				new HttpMediaTypeNotSupportedException(MediaType.TEXT_PLAIN, List.of(MediaType.APPLICATION_JSON)));
+
+		assertProblem(problem, HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Unsupported media type", "unsupported-media-type");
+		assertThat(problem.getDetail())
+				.contains("text/plain")
+				.contains("application/json");
+	}
+
+	@Test
+	void unknownEndpointIsMappedTo404() {
+		var problem = handler.handleNoResource(new NoResourceFoundException(HttpMethod.GET, "/api/v1/unknown"));
+
+		assertProblem(problem, HttpStatus.NOT_FOUND, "Resource not found", "not-found");
+		assertThat(problem.getDetail())
+				.contains("GET")
+				.contains("/api/v1/unknown");
 	}
 
 	@Test

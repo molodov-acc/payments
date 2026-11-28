@@ -6,13 +6,21 @@ import com.fintech.payments.support.AbstractIntegrationTest;
 import com.fintech.payments.transfer.domain.TransferStatus;
 import com.fintech.payments.transfer.dto.TransferResponse;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.ResultActions;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
+import static com.fintech.payments.support.ProblemAssertions.expectProblem;
+import static com.fintech.payments.support.ProblemAssertions.expectValidationError;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -122,6 +130,125 @@ class TransferReviewFlowIT extends AbstractIntegrationTest {
 				.andExpect(status().isConflict());
 
 		assertThat(reviewRows(transferId)).isEmpty();
+	}
+
+	@Test
+	void unknownTransferIsNotFoundAndWritesNoAudit() throws Exception {
+		var unknown = UUID.randomUUID();
+
+		expectProblem(review(unknown, new ReviewTransferRequest(ReviewAction.APPROVE, null)),
+				HttpStatus.NOT_FOUND, "not-found", "Resource not found")
+				.andExpect(jsonPath("$.detail").value("Transfer %s not found".formatted(unknown)));
+
+		assertThat(reviewRows(unknown)).isEmpty();
+	}
+
+	@Test
+	void blankReviewerIsBadRequestAndLeavesTransferUntouched() throws Exception {
+		var pending = awaitingTransfer();
+
+		expectProblem(mockMvc.perform(post("/api/v1/transfers/{transferId}/review", pending.transferId())
+						.header("X-Reviewer-Id", "   ")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content(objectMapper.writeValueAsString(
+								new ReviewTransferRequest(ReviewAction.APPROVE, null)))),
+				HttpStatus.BAD_REQUEST, "bad-request", "Bad request")
+				.andExpect(jsonPath("$.detail")
+						.value("X-Reviewer-Id must be between 1 and 100 characters long"));
+
+		assertThat(readTransferStatus(pending.transferId())).isEqualTo(TransferStatus.FRAUD_CHECK);
+		assertThat(reviewRows(pending.transferId())).isEmpty();
+	}
+
+	@Test
+	void rejectWithBlankCommentIsBadRequestAndWritesNoAudit() throws Exception {
+		var pending = awaitingTransfer();
+
+		expectProblem(review(pending.transferId(),
+						new ReviewTransferRequest(ReviewAction.REJECT, "   ")),
+				HttpStatus.BAD_REQUEST, "bad-request", "Bad request")
+				.andExpect(jsonPath("$.detail").value("comment is required when rejecting a transfer"));
+
+		assertThat(readTransferStatus(pending.transferId())).isEqualTo(TransferStatus.FRAUD_CHECK);
+		assertThat(reviewRows(pending.transferId())).isEmpty();
+	}
+
+	@Test
+	void missingActionIsValidationErrorAndWritesNoAudit() throws Exception {
+		var pending = awaitingTransfer();
+
+		expectValidationError(mockMvc.perform(post("/api/v1/transfers/{transferId}/review", pending.transferId())
+						.header("X-Reviewer-Id", REVIEWER)
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{\"comment\":\"looks fine\"}")), "action");
+
+		assertThat(readTransferStatus(pending.transferId())).isEqualTo(TransferStatus.FRAUD_CHECK);
+		assertThat(reviewRows(pending.transferId())).isEmpty();
+	}
+
+	/**
+	 * Деньги исчезли между попаданием в очередь и решением человека.
+	 * Аудит решения коммитится отдельной транзакцией, исполнение падает
+	 * по бизнес-правилу, FAILED фиксируется третьей транзакцией.
+	 */
+	@Test
+	void approveWhenFundsDisappearedEndsInFailedButKeepsAudit() throws Exception {
+		var pending = awaitingTransfer();
+		jdbcTemplate.update("UPDATE accounts SET balance = 0.00 WHERE id = ?", pending.fromAccountId());
+
+		var result = review(pending.transferId(), new ReviewTransferRequest(ReviewAction.APPROVE, null))
+				.andExpect(status().isOk())
+				.andReturn();
+
+		var response = read(result, TransferResponse.class);
+		assertThat(response.status()).isEqualTo(TransferStatus.FAILED);
+		assertThat(response.statusReason()).contains("Insufficient funds");
+		assertThat(readBalance(pending.fromAccountId())).isEqualByComparingTo("0.00");
+		assertThat(readBalance(pending.toAccountId())).isEqualByComparingTo("0.00");
+		assertThat(reviewRows(pending.transferId())).hasSize(1);
+	}
+
+	/**
+	 * Два ревьюера нажимают "Одобрить" одновременно. PESSIMISTIC_WRITE
+	 * выстраивает их в очередь: ровно один получает 200, второй — 409,
+	 * аудит и движение денег происходят один раз.
+	 */
+	@Test
+	void concurrentApprovalsHaveSingleWinner() throws Exception {
+		var pending = awaitingTransfer();
+		var body = objectMapper.writeValueAsString(new ReviewTransferRequest(ReviewAction.APPROVE, null));
+
+		int attempts = 2;
+		var ready = new CountDownLatch(attempts);
+		var start = new CountDownLatch(1);
+		var executor = Executors.newFixedThreadPool(attempts);
+		List<Integer> statuses = new ArrayList<>();
+		try {
+			var futures = IntStream.range(0, attempts)
+					.mapToObj(i -> executor.submit(() -> {
+						ready.countDown();
+						start.await(ASYNC_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+						return mockMvc.perform(post("/api/v1/transfers/{transferId}/review", pending.transferId())
+										.header("X-Reviewer-Id", REVIEWER)
+										.contentType(MediaType.APPLICATION_JSON)
+										.content(body))
+								.andReturn().getResponse().getStatus();
+					}))
+					.toList();
+
+			assertThat(ready.await(ASYNC_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).isTrue();
+			start.countDown();
+			for (var future : futures) {
+				statuses.add(future.get(ASYNC_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
+			}
+		} finally {
+			executor.shutdownNow();
+		}
+
+		assertThat(statuses).containsExactlyInAnyOrder(200, 409);
+		assertThat(reviewRows(pending.transferId())).hasSize(1);
+		assertThat(readBalance(pending.fromAccountId())).isEqualByComparingTo("2850000.00");
+		assertThat(readBalance(pending.toAccountId())).isEqualByComparingTo("150000.00");
 	}
 
 	/**

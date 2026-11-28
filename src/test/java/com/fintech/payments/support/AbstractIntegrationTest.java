@@ -76,7 +76,11 @@ public abstract class AbstractIntegrationTest {
 	}
 
 	protected UUID createAccount(String ownerName, String initialBalance) {
-		var request = new CreateAccountRequest(ownerName, "RUB", new BigDecimal(initialBalance));
+		return createAccount(ownerName, initialBalance, "RUB");
+	}
+
+	protected UUID createAccount(String ownerName, String initialBalance, String currency) {
+		var request = new CreateAccountRequest(ownerName, currency, new BigDecimal(initialBalance));
 		try {
 			var result = mockMvc.perform(post("/api/v1/accounts")
 							.contentType(MediaType.APPLICATION_JSON)

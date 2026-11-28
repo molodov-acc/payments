@@ -116,6 +116,14 @@ docker compose exec postgres psql -U payments -d payments -c \
 
 ## Ошибки, повторы и DLT
 
+HTTP-ошибки возвращаются единым `ProblemDetail` (RFC 7807): `status`, `title`, `detail`,
+стабильный `type` (`https://api.payments.local/errors/...`) и `timestamp`. Ошибки валидации
+дополнительно содержат карту `errors` с именами полей. Один `@RestControllerAdvice`
+покрывает 400 (валидация, битый JSON, неверный UUID/enum, отсутствующий заголовок),
+404 (нет ресурса или endpoint'а), 405 (метод), 409 (идемпотентность, конкурентное
+изменение), 415 (Content-Type) и 422 (бизнес-правило). Детали БД и парсера наружу не
+попадают.
+
 Если обработка сообщения падает, консьюмер повторяет попытку с экспоненциальной паузой:
 
 | Попытка | Пауза перед попыткой |
@@ -233,8 +241,13 @@ src/main/resources/db/changelog/
 
 | Команда | Что запускается | Нужен Docker |
 |---|---|---|
-| `./mvnw test` | surefire, классы `*Test` — unit + Mockito | нет |
+| `./mvnw test` | surefire, классы `*Test` — unit, Mockito и HTTP-срезы `@WebMvcTest` | нет |
 | `./mvnw verify` | всё выше плюс failsafe, классы `*IT` — интеграционные на Testcontainers | да |
+
+HTTP-контракт проверяется на двух уровнях. `@WebMvcTest`-срезы поднимают только MVC
+(контроллер, Jackson, Bean Validation, `GlobalExceptionHandler`) с замоканным сервисом:
+это быстро и не требует Docker. Сценарии, где важны реальные транзакции, блокировки,
+констрейнты и Kafka, вынесены в IT.
 
 Интеграционные тесты поднимают `postgres:16-alpine` и `apache/kafka:3.9.1` — те же версии,
 что в `docker-compose.yml`. Контейнеры создаются как бины `@TestConfiguration`, стартуют один
@@ -244,9 +257,14 @@ src/main/resources/db/changelog/
 | Класс | Что проверяет |
 |---|---|
 | `ApplicationContextIT` | контекст поднимается: Liquibase-миграции + `ddl-auto: validate` на реальном DDL |
+| `AccountControllerTest` | валидация счёта, неверный UUID, 404, 405/415, `ProblemDetail` |
+| `TransferControllerTest` | `Idempotency-Key`, валидация перевода, enum/UUID в параметрах, 409/422 |
+| `TransferReviewControllerTest` | обязательный `X-Reviewer-Id`, валидация решения, 404/409 |
+| `AccountApiIT` | дефолты и нормализация, границы длины/валюты/баланса, 415, неизвестный URL |
 | `TransferApiIT` | REST -> БД -> Kafka -> антифрод -> БД, replay по `Idempotency-Key`, конфликт ключа |
+| `TransferApiNegativeIT` | бизнес-правила, пагинация, недостаток средств -> `FAILED`, гонка одного ключа |
 | `FraudFlowIT` | пороги правил: `APPROVE` / `MANUAL_REVIEW` / `REJECT` и балансы после каждого исхода |
-| `TransferReviewFlowIT` | approve/reject, повторный разбор -> 409, аудит, валидация входа |
+| `TransferReviewFlowIT` | approve/reject, повторный разбор -> 409, аудит, конкурентные решения |
 | `KafkaDltFlowIT` | «ядовитое» событие уходит в `transfer.initiated.DLT`, партиция продолжает работать |
 
 Первый запуск `verify` дольше: Testcontainers скачивает образы и стартует брокер.

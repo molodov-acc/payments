@@ -7,11 +7,14 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.net.URI;
 import java.time.Instant;
@@ -107,6 +110,45 @@ public class GlobalExceptionHandler {
 		log.debug("Malformed request body", ex);
 		return problem(HttpStatus.BAD_REQUEST, "Malformed request body",
 				"Request body cannot be parsed", "bad-request");
+	}
+
+	/**
+	 * Неподдерживаемый HTTP-метод (например, PUT на коллекцию).
+	 * Без этого обработчика Spring отдаёт 405 без ProblemDetail-тела, и клиент
+	 * получает ошибку в другом формате, чем остальной API.
+	 */
+	@ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+	public ProblemDetail handleMethodNotSupported(HttpRequestMethodNotSupportedException ex) {
+		var supported = ex.getSupportedHttpMethods();
+		var detail = supported == null || supported.isEmpty()
+				? "HTTP method '%s' is not supported for this endpoint".formatted(ex.getMethod())
+				: "HTTP method '%s' is not supported for this endpoint. Supported: %s"
+						.formatted(ex.getMethod(), supported);
+		return problem(HttpStatus.METHOD_NOT_ALLOWED, "Method not allowed", detail, "method-not-allowed");
+	}
+
+	/**
+	 * Неподдерживаемый Content-Type. 415 должен приходить в том же формате,
+	 * что и остальные ошибки: клиент не должен разбирать HTML или пустое тело.
+	 */
+	@ExceptionHandler(HttpMediaTypeNotSupportedException.class)
+	public ProblemDetail handleUnsupportedMediaType(HttpMediaTypeNotSupportedException ex) {
+		var supported = ex.getSupportedMediaTypes();
+		var detail = supported == null || supported.isEmpty()
+				? "Content type '%s' is not supported".formatted(ex.getContentType())
+				: "Content type '%s' is not supported. Supported: %s"
+						.formatted(ex.getContentType(), supported);
+		return problem(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Unsupported media type", detail, "unsupported-media-type");
+	}
+
+	/**
+	 * Неизвестный URL. Spring Boot 3.2+ бросает NoResourceFoundException вместо
+	 * тихого 404 в обход DispatcherServlet: без обработчика тело ответа пустое.
+	 */
+	@ExceptionHandler(NoResourceFoundException.class)
+	public ProblemDetail handleNoResource(NoResourceFoundException ex) {
+		return problem(HttpStatus.NOT_FOUND, "Resource not found",
+				"No endpoint for %s %s".formatted(ex.getHttpMethod(), ex.getResourcePath()), "not-found");
 	}
 
 	/**
