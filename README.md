@@ -1,5 +1,7 @@
 # Payment Processing Service
 
+[![CI](https://github.com/molodov-acc/payments/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/molodov-acc/payments/actions/workflows/ci.yml)
+
 Учебный (pet) проект: сервис банковских переводов с антифрод-проверками.
 Демонстрирует enterprise-подход: строгие слои, идемпотентность, пессимистичные блокировки,
 асинхронную обработку через Kafka, миграции Liquibase и интеграционные тесты на Testcontainers.
@@ -400,6 +402,38 @@ HTTP-контракт проверяется на двух уровнях. `@Web
 Кастомные `ProducerFactory` и DLT-продюсер берут адрес брокера из `KafkaConnectionDetails`:
 `@ServiceConnection` действует только на авто-конфигурацию Boot, а собственные фабрики без
 этого писали бы в `localhost:9092`, пока консьюмер слушает контейнер.
+
+## CI
+
+GitHub Actions, workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+Проверяется ровно та же команда, что и локально:
+
+```bash
+./mvnw --batch-mode --no-transfer-progress verify
+```
+
+| Что | Как |
+|---|---|
+| Триггеры | `push` в `main`, `pull_request` в `main`, ручной запуск `workflow_dispatch` |
+| Окружение | `ubuntu-latest`, Temurin JDK 21, кэш `~/.m2` по хешу `pom.xml` |
+| Docker | с раннера: Testcontainers поднимает `postgres:16-alpine` и `apache/kafka:3.9.1` — те же образы, что в `docker-compose.yml` |
+| Порядок | surefire `*Test` (unit, Docker не нужен) -> failsafe `*IT` (Postgres + Kafka в контейнерах) |
+| Артефакты | `target/surefire-reports`, `target/failsafe-reports` — только при падении, хранение 7 дней |
+| Экономия | `concurrency` + `cancel-in-progress`: новый пуш в ту же ветку отменяет предыдущий прогон; `timeout-minutes: 30` защищает от зависшего job |
+
+Почему один job, а не два (unit отдельно от IT): `verify` всё равно прогоняет юнит-тесты
+перед интеграционными, поэтому второй job запускался бы с `-Dmaven.test.skip.exec`-хаком
+или с дублированием работы. Один последовательный прогон дешевле и повторяет локальную
+команду один-в-один: «зелено на ноутбуке» = «зелено в CI».
+
+Ограничения, о которых стоит помнить:
+
+- образы контейнеров скачиваются на каждом прогоне (кэша Docker-слоёв нет) — первый
+  `verify` в CI заметно дольше локального; лечится `docker save`/`docker load` в кэш
+  Actions, но это усложняет workflow;
+- `actions/*` подключены по major-тегу (`@v4`); в продакшене их пиннят по commit SHA —
+  это supply-chain-защита, а не удобство;
+- публикации образа и деплоя нет: сервис учебный, CI проверяет только качество кода.
 
 ## Документация проекта
 

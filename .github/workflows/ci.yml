@@ -1,0 +1,72 @@
+name: CI
+
+# Когда запускаемся:
+#   push в main — каждый коммит в основную ветку даёт зелёный/красный статус;
+#   pull_request в main — проверяем ветку ДО мержа, а не после;
+#   workflow_dispatch — ручной прогон из UI (удобно перепроверить флаки).
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+# Принцип наименьших привилегий: сборке нужен только read.
+# GITHUB_TOKEN не сможет ни пушить, ни менять релизы — максимум скачать код
+# и загрузить артефакты (upload-artifact прав не требует).
+permissions:
+  contents: read
+
+# Новый коммит в ту же ветку отменяет предыдущий прогон: платим за актуальный код,
+# а не за историю. group включает имя workflow, чтобы concurrency не пересекалась
+# с будущими workflow (deploy, nightly).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: ./mvnw verify (Testcontainers)
+    # ubuntu-latest — не декорация: на раннере уже есть Docker daemon,
+    # без него Testcontainers не поднимет Postgres и Kafka.
+    runs-on: ubuntu-latest
+    # Защита от «зависшего» прогона: fail-fast через 30 минут,
+    # иначе job съедает лимит в 6 часов.
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # Кэш ~/.m2 между прогонами (ключ считается по хешу pom.xml):
+      # первый запуск качает зависимости, следующие — почти мгновенно.
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Show Docker version
+        # Диагностика: если Testcontainers упал, первым делом смотрим,
+        # был ли жив Docker daemon на раннере.
+        run: docker info --format '{{.ServerVersion}} ({{.OperatingSystem}})'
+
+      # Одна команда = весь пайплайн: компиляция, surefire (*Test, без Docker),
+      # затем failsafe (*IT на реальных Postgres/Kafka в контейнерах).
+      # --batch-mode: без прогресс-баров и интерактива; --no-transfer-progress: меньше лога.
+      - name: Build and test
+        run: ./mvnw --batch-mode --no-transfer-progress verify
+
+      # Отчёты нужны, когда всё красное: без них в логе видно только
+      # «There are test failures», а какая проверка упала — нет.
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            target/surefire-reports/
+            target/failsafe-reports/
+          retention-days: 7
+          if-no-files-found: ignore
