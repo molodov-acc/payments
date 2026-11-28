@@ -6,6 +6,15 @@
 Демонстрирует enterprise-подход: строгие слои, идемпотентность, пессимистичные блокировки,
 асинхронную обработку через Kafka, миграции Liquibase и интеграционные тесты на Testcontainers.
 
+## Содержание
+
+- [Стек](#стек) · [Требования](#требования) · [Быстрый старт](#быстрый-старт)
+- [Схема потоков](#схема-потоков) · [API](#api) · [Как проходит перевод](#как-проходит-перевод)
+- [Ручной разбор (MANUAL_REVIEW)](#ручной-разбор-manual_review) · [Ошибки, повторы и DLT](#ошибки-повторы-и-dlt) · [Replay DLT](#replay-dlt-админский-endpoint)
+- [Метрики](#метрики) · [Health probes](#health-probes) · [Антифрод-правила](#антифрод-правила)
+- [Локальная инфраструктура](#локальная-инфраструктура) · [Структура пакетов](#структура-пакетов) · [Миграции](#миграции)
+- [Тесты](#тесты) · [CI](#ci) · [Ограничения и что дальше](#ограничения-и-что-дальше)
+
 ## Стек
 
 | Слой | Технология |
@@ -43,6 +52,165 @@ docker compose ps
 
 Приложение поднимается на `http://localhost:8080`, health — `/actuator/health`.
 Схема БД создаётся только Liquibase при старте, Hibernate работает в режиме `validate`.
+
+## Схема потоков
+
+Один процесс, но три «потока»: синхронный REST, асинхронная проверка через Kafka и
+операторское восстановление из DLT.
+
+**Основной сценарий.** Деньги не двигаются, пока антифрод не вынес решение, а событие
+публикуется только после коммита транзакции создания перевода.
+
+```mermaid
+flowchart LR
+    client(["Клиент"])
+    operator(["Оператор"])
+
+    subgraph svc["payment-processing-service"]
+        ctrl["TransferController<br/>POST /api/v1/transfers"]
+        facade["TransferFacade<br/>PENDING + снимок ответа в одной транзакции"]
+        consumer["FraudCheckConsumer<br/>группа payments-fraud-check"]
+        rules["FraudRuleEngine<br/>сумма + velocity"]
+        exec["TransferExecutionService<br/>PESSIMISTIC_WRITE, id по возрастанию"]
+        replay["DltReplayService<br/>dry-run по умолчанию"]
+    end
+
+    db[("PostgreSQL<br/>Liquibase, ddl-auto: validate")]
+    topic[["transfer.initiated"]]
+    dlt[["transfer.initiated.DLT"]]
+
+    client -->|"1. Idempotency-Key + тело"| ctrl
+    ctrl --> facade
+    facade -->|"2. перевод + ключ"| db
+    facade -.->|"3. AFTER_COMMIT, ключ = transferId"| topic
+    topic -->|"4. событие"| consumer
+    consumer --> rules
+    rules -->|"5. решение и статус"| db
+    consumer -->|"APPROVE"| exec
+    exec -->|"6. списание и зачисление"| db
+    consumer -.->|"ошибка после всех повторов"| dlt
+    operator -->|"POST /api/v1/admin/dlt/replay"| replay
+    dlt --> replay
+    replay -.->|"исходные байты, без kafka_dlt-*"| topic
+```
+
+**Статусы перевода.** Финальные статусы (`COMPLETED`, `REJECTED`, `FAILED`) неизменны:
+повторная доставка события или повторное исполнение для них — no-op.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: POST /api/v1/transfers
+    PENDING --> COMPLETED: антифрод APPROVE + исполнение
+    PENDING --> FRAUD_CHECK: MANUAL_REVIEW
+    PENDING --> REJECTED: антифрод REJECT
+    PENDING --> FAILED: исполнение не удалось
+    FRAUD_CHECK --> COMPLETED: review APPROVE
+    FRAUD_CHECK --> REJECTED: review REJECT
+    FRAUD_CHECK --> FAILED: review APPROVE, но денег не хватило
+    COMPLETED --> [*]
+    REJECTED --> [*]
+    FAILED --> [*]
+```
+
+**Сбой обработки.** Ретраи блокирующие: партиция ждёт, пока сообщение не обработается
+или не уедет в DLT. Так порядок событий по счёту не нарушается ценой пропускной способности.
+
+```mermaid
+flowchart TD
+    msg["сообщение из transfer.initiated"] --> handle["FraudCheckConsumer"]
+    handle --> ok{"обработчик упал?"}
+    ok -->|"нет"| committed["offset закоммичен<br/>партиция идёт дальше"]
+    ok -->|"да"| kind{"ошибка временная?"}
+    kind -->|"доменная, например «перевод не найден»"| toDlt["сразу в transfer.initiated.DLT"]
+    kind -->|"да: таймаут, deadlock, недоступна БД"| backoff["повторы 1s -> 2s -> 4s<br/>партиция стоит"]
+    backoff --> success{"успех?"}
+    success -->|"да"| committed
+    success -->|"нет"| toDlt
+    toDlt --> replay["POST /api/v1/admin/dlt/replay"]
+    replay -->|"исходные байты, тот же ключ"| msg
+```
+
+## API
+
+База: `http://localhost:8080`. Формат — JSON (`Content-Type: application/json`),
+деньги — строка с двумя знаками (`"100.00"`), идентификаторы — UUID.
+
+| Метод | Путь | Заголовки | Тело / query | Успех | Ошибки |
+|---|---|---|---|---|---|
+| `POST` | `/api/v1/accounts` | — | `{ownerName, currency?, initialBalance?}` | `201` + `Location`, `AccountResponse` | `400` |
+| `GET` | `/api/v1/accounts/{id}` | — | — | `200`, `AccountResponse` | `400` (не UUID), `404` |
+| `POST` | `/api/v1/transfers` | `Idempotency-Key` (8..64) | `{fromAccountId, toAccountId, amount, description?}` | `201` (создан) / `200` (повтор ключа) | `400`, `404` (нет счёта), `409` (ключ занят другим телом), `422` (валюта, одинаковые счета, счёт заблокирован) |
+| `GET` | `/api/v1/transfers` | — | `status?`, `page` (>= 0), `size` (1..100) | `200`, `PageResponse<TransferResponse>` | `400` |
+| `GET` | `/api/v1/transfers/{id}` | — | — | `200`, `TransferResponse` | `400`, `404` |
+| `POST` | `/api/v1/transfers/{id}/review` | `X-Reviewer-Id` (1..100) | `{action: APPROVE\|REJECT, comment?}` | `200`, `TransferResponse` | `400`, `404`, `409` (уже разобран) |
+| `POST` | `/api/v1/admin/dlt/replay` | `X-Admin-Token` | `{limit?, dryRun?}` — тело необязательно | `200`, `DltReplayResponse` | `400`, `403` (токен), `503` (replay выключен) |
+| `GET` | `/actuator/health[/liveness\|/readiness]` | — | — | `200` `UP` | `503` `DOWN` |
+| `GET` | `/actuator/prometheus`, `/actuator/metrics` | — | — | `200` | — |
+
+Контракты ответов:
+
+```text
+AccountResponse   { id, ownerName, currency, balance, status, createdAt, updatedAt }
+TransferResponse  { id, fromAccountId, toAccountId, amount, currency, status,
+                    description, statusReason, createdAt }
+PageResponse      { content, page, size, totalElements, totalPages }
+```
+
+`statusReason` заполняется только для `FAILED` и `REJECTED`. `PageImpl` из Spring Data
+наружу не отдаётся: контракт пагинации — собственный record, чтобы обновление Boot
+не ломало клиентов.
+
+### Идемпотентность
+
+- `Idempotency-Key` обязателен, 8..64 символа. Повтор с тем же ключом и тем же телом
+  возвращает `200` и сохранённый снимок ответа; с другим телом — `409`.
+- Перевод и снимок ответа пишутся в одной транзакции, поэтому «полузаписанных» ключей нет.
+- Снимок — состояние на момент создания (`PENDING`). Актуальный статус всегда читается
+  через `GET /api/v1/transfers/{id}`, а не из повторного `POST`.
+
+### Ошибки
+
+Единый формат `ProblemDetail` (RFC 7807). `type` — стабильный URI, по нему можно ветвиться
+в коде клиента, не парся `detail`.
+
+| `type` | HTTP | Когда |
+|---|---|---|
+| `validation` | `400` | Bean Validation; в теле дополнительно карта `errors` по полям |
+| `bad-request` | `400` | битый JSON, неверный UUID/enum/параметр, отсутствующий обязательный заголовок |
+| `not-found` | `404` | нет ресурса или endpoint'а |
+| `method-not-allowed` | `405` | неподдерживаемый HTTP-метод |
+| `conflict` | `409` | идемпотентность, конкурентное изменение, нарушение констрейнта |
+| `unsupported-media-type` | `415` | тело не `application/json` |
+| `business-rule` | `422` | доменное правило: одинаковые счета, валюта, неактивный счёт |
+| `forbidden` | `403` | неверный `X-Admin-Token` |
+| `replay-disabled` | `503` | `DLT_REPLAY_ENABLED=false` |
+
+```json
+{
+  "type": "https://api.payments.local/errors/validation",
+  "title": "Validation failed",
+  "status": 400,
+  "detail": "Request validation failed",
+  "timestamp": "2026-11-28T20:15:00Z",
+  "errors": { "amount": "amount must be greater than 0" }
+}
+```
+
+### Минимальный сценарий
+
+```bash
+# счёт с балансом 1000.00 RUB
+curl -s -X POST localhost:8080/api/v1/accounts -H 'Content-Type: application/json' \
+  -d '{"ownerName":"Alice","initialBalance":1000.00}'
+
+# перевод: 201 -> через Kafka приходит решение антифрода
+curl -s -X POST localhost:8080/api/v1/transfers \
+  -H 'Content-Type: application/json' -H "Idempotency-Key: demo-$(date +%s)" \
+  -d '{"fromAccountId":"<A>","toAccountId":"<B>","amount":100.00,"description":"rent"}'
+
+# актуальный статус (PENDING -> COMPLETED)
+curl -s localhost:8080/api/v1/transfers/<transferId>
+```
 
 ## Как проходит перевод
 
@@ -434,6 +602,46 @@ GitHub Actions, workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 - `actions/*` подключены по major-тегу (`@v4`); в продакшене их пиннят по commit SHA —
   это supply-chain-защита, а не удобство;
 - публикации образа и деплоя нет: сервис учебный, CI проверяет только качество кода.
+
+## Ограничения и что дальше
+
+Проект учебный, и это осознанная часть дизайна: лучше явно зафиксировать границы, чем
+делать вид, что сервис готов принимать деньги клиентов. Ниже — что упрощено и как это
+решается в продакшене.
+
+| Область | Как сейчас | Что нужно в проде |
+|---|---|---|
+| Доставка событий | событие публикуется после коммита (`@TransactionalEventListener`, `AFTER_COMMIT`): падение процесса между коммитом и отправкой оставляет перевод в `PENDING` без события (at-most-once) | Transactional Outbox: строка `outbox` пишется в транзакции перевода, отдельный relay публикует и ретраит; либо CDC (Debezium) |
+| Зависшие переводы | нет reconciler'а: `PENDING` после технического сбоя исполнения никто не добивает автоматически, повторный review даёт `409` | планировщик: «старые» `PENDING` → повторная постановка события или `FAILED` с причиной; saga с шагами |
+| Дубли | at-least-once приходит от Kafka; дубли закрыты доменом (`UNIQUE(fraud_checks.transfer_id)`, исполнение `COMPLETED` — no-op) | те же инварианты + идемпотентность на шлюзе, outbox как единственный источник публикаций |
+| Идемпотентность | `idempotency_keys` растёт без TTL, нет состояния `IN_FLIGHT` для параллельных запросов с одним ключом | TTL/партиционирование, статус `PROCESSING`, горячий слой в Redis |
+| Аутентификация | `X-Reviewer-Id` и `X-Admin-Token` — заглушки: значение не аутентифицируется, ролей нет | Spring Security + OAuth2/JWT, роли `REVIEWER`/`ADMIN`, mTLS или приватная сеть для админки, неизменяемый audit trail |
+| Учёт денег | одна валюта на перевод (иначе `422`), FX нет; ledger отсутствует — только `balance` счёта и запись перевода | мультивалютность с курсами, ledger двойной записи (`debit`/`credit`), сверка и отчётность |
+| Конкурентность | `PESSIMISTIC_WRITE` держит строки счетов до коммита, пул 10 соединений, deadlock → `409` клиенту | короткие транзакции, retry на deadlock, лимиты на счёт, шардирование по счёту |
+| Антифрод | правила в коде, пороги в yaml; velocity считает все переводы, включая `REJECTED`/`FAILED`; внешних скорингов нет | счётчики только по успешным, правила в конфиге/движке, списки и ML-скоринг, фидбек-луп по фроду |
+| Kafka | PLAINTEXT, без SSL/SASL в собственных продюсерах; блокирующие ретраи останавливают партицию | SASL_SSL + `SslBundle`, non-blocking retry topics, алерты на рост DLT |
+| Наблюдаемость | метрики и probes есть; трейсинга и structured logging нет; `/actuator/health` с деталями открыт | Micrometer Tracing/OTel, JSON-логи, actuator `when-authorized`, алерты на p95, DLT и `FAILED` |
+| API | только `/v1`, без OpenAPI, offset-пагинация, нет rate limiting | springdoc-openapi, cursor-пагинация, rate limit на шлюзе, версионирование контрактов |
+| CI/CD | нет Dockerfile, публикации образа и деплоя; e2e через реальный HTTP не гоняется | Jib/buildpacks, registry, Helm/K8s, smoke-тесты после деплоя, миграции отдельным шагом |
+| Тесты | нет нагрузочных и contract-тестов; асинхронные сценарии на Awaitility (риск флаков на медленном раннере) | Gatling/k6, Pact, стабилизация ожиданий, Testcontainers Cloud |
+
+### Порядок работ, если бы это был прод
+
+1. **Outbox + reconciler** — закрывают единственный сценарий потери события и «зависший» перевод.
+2. **Spring Security + ledger** — деньги клиентов невозможны без ролей, аудита и двойной записи.
+3. **SASL_SSL и non-blocking retries** — безопасность транспорта и устойчивость партиции.
+4. **Tracing и алерты** — без них инцидент в асинхронном потоке не диагностируется.
+5. **CI/CD и нагрузочные тесты** — проверка не только логики, но и поведения под нагрузкой.
+
+### Что уже закрыто честно
+
+- идемпотентность на уровне БД: `UNIQUE(idempotency_keys.request_key)` + снимок ответа в одной транзакции;
+- отсутствие deadlock при переводах: блокировка счетов в порядке возрастания `id`;
+- at-least-once без двойного списания: решение читается из `fraud_checks`, `COMPLETED` — no-op;
+- retry с экспоненциальной паузой, DLT и повторяемый (не одноразовый) replay;
+- единый `ProblemDetail` на все ошибки, включая 405/415 и отсутствующие заголовки;
+- схема БД только из Liquibase, `ddl-auto: validate` ловит расхождение Entity и DDL при старте;
+- 230 тестов, из них 67 — интеграционные на реальных Postgres и Kafka, плюс зелёный CI на каждый пуш.
 
 ## Документация проекта
 
