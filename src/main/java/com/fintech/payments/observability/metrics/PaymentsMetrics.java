@@ -34,6 +34,7 @@ public class PaymentsMetrics {
 	public static final String TRANSFER_FAILURES = "payments.transfer.failures";
 	public static final String REVIEW_DECISIONS = "payments.review.decisions";
 	public static final String DLT_PUBLICATIONS = "payments.dlt.publications";
+	public static final String DLT_REPLAYS = "payments.dlt.replays";
 
 	private final MeterRegistry registry;
 
@@ -85,6 +86,15 @@ public class PaymentsMetrics {
 	 */
 	public void dltPublished(String reason) {
 		counter(DLT_PUBLICATIONS, "Messages published to dead letter topic", "reason", reason).increment();
+	}
+
+	/**
+	 * Исход операторского replay DLT (тег outcome — значение enum'а, не текст ошибки).
+	 * Считаем только реальные прогоны: dry-run ничего не меняет и в метрику не попадает,
+	 * иначе «сколько сообщений вернули в работу» было бы не отличить от «сколько посмотрели».
+	 */
+	public void dltReplay(String outcome) {
+		counter(DLT_REPLAYS, "DLT records processed by admin replay", "outcome", outcome).increment();
 	}
 
 	private Counter counter(String name, String description, String tagName, String tagValue) {

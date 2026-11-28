@@ -169,6 +169,69 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
 | `KAFKA_RETRY_INITIAL_INTERVAL` | `1s` | первая пауза |
 | `KAFKA_RETRY_MULTIPLIER` | `2.0` | множитель паузы |
 
+## Replay DLT (админский endpoint)
+
+Когда баг в обработчике уже исправлен, «ядовитые» сообщения нужно вернуть в работу.
+Для этого есть операторский endpoint (тело запроса необязательное):
+
+```bash
+# 1. Сухой прогон: что было бы отправлено (dryRun=true по умолчанию)
+curl -s -X POST localhost:8080/api/v1/admin/dlt/replay \
+  -H 'X-Admin-Token: dev-token' -H 'Content-Type: application/json' \
+  -d '{"limit":50}' | jq
+
+# 2. Реальная отправка
+curl -s -X POST localhost:8080/api/v1/admin/dlt/replay \
+  -H 'X-Admin-Token: dev-token' -H 'Content-Type: application/json' \
+  -d '{"limit":50,"dryRun":false}' | jq
+```
+
+Ответ — отчёт по каждой записи:
+
+```json
+{
+  "dryRun": false, "scanned": 2, "replayed": 1, "wouldReplay": 0,
+  "skipped": 1, "failed": 0, "truncated": false,
+  "records": [
+    {"partition": 1, "offset": 4, "key": "4f1c…", "outcome": "REPLAYED",
+     "originalTopic": "transfer.initiated", "exceptionClass": "…ListenerExecutionFailedException"},
+    {"partition": 2, "offset": 7, "key": "9ab0…", "outcome": "SKIPPED_MALFORMED",
+     "originalTopic": "transfer.initiated", "exceptionClass": "…DeserializationException"}
+  ]
+}
+```
+
+| Исход | Что значит |
+|---|---|
+| `REPLAYED` | исходные байты опубликованы в `transfer.initiated` под тем же ключом |
+| `WOULD_REPLAY` | dry-run: запись была бы опубликована |
+| `SKIPPED_MALFORMED` | payload — не `TransferInitiatedEvent`; в топик не возвращаем, иначе DLT-пинг-понг |
+| `SKIPPED_UNROUTABLE_TOPIC` | `kafka_dlt-original-topic` не совпал с нашим топиком (заголовки приходят из данных) |
+| `SEND_FAILED` | брокер не подтвердил публикацию; остальные записи всё равно обработаны |
+
+Ограничения и решения, которые важно помнить:
+
+- **Повторяемость.** Отдельная группа `payments-dlt-replay`, `assign` + `seekToBeginning`,
+  **offset'ы не коммитятся**: повторный вызов снова видит те же записи. Replay — at-least-once,
+  защита от дублей лежит в домене (`UNIQUE(fraud_checks.transfer_id)`, `execute` для
+  `COMPLETED` — no-op), а не в этом endpoint'е.
+- **Защита.** Пока нет Spring Security, доступ закрыт общим секретом в заголовке
+  `X-Admin-Token` (сравнение constant-time). `enabled=false` → 503 `replay-disabled`;
+  `enabled=true` без токена → приложение не стартует (fail fast). В проде такой endpoint
+  дополнительно закрывают сетью/mTLS.
+- **Живой топик не засоряется.** Публикуем `ProducerRecord` без заголовков: `kafka_dlt-*`
+  и exception-заголовки в `transfer.initiated` не переезжают.
+- **Порядок.** Публикация идёт под тем же ключом (`transferId`), партиций у DLT столько же,
+  сколько у исходного топика, поэтому событие возвращается в свою партицию.
+
+| Переменная | По умолчанию | Смысл |
+|---|---|---|
+| `DLT_REPLAY_ENABLED` | `false` | kill switch админского replay |
+| `DLT_REPLAY_TOKEN` | — | общий секрет для `X-Admin-Token` |
+| `DLT_REPLAY_CONSUMER_GROUP` | `payments-dlt-replay` | группа читателя DLT |
+| `DLT_REPLAY_DEFAULT_LIMIT` | `50` | записей за вызов, если `limit` не указан |
+| `DLT_REPLAY_MAX_LIMIT` | `500` | верхняя граница; больше — урезается, в отчёте `truncated` |
+
 ## Метрики
 
 Actuator открыт на `/actuator`: `health`, `info`, `metrics` и `prometheus`.
@@ -190,6 +253,7 @@ curl -s localhost:8080/actuator/metrics/payments.transfer.requests
 | `payments.transfer.failures` | counter | `reason=insufficient_funds\|business_rule\|technical` | отказы исполнения по причине |
 | `payments.review.decisions` | counter | `action=approve\|reject` | решения ручного разбора |
 | `payments.dlt.publications` | counter | `reason=deserialization\|exception` | сообщения, реально опубликованные в DLT |
+| `payments.dlt.replays` | counter | `outcome=replayed\|skipped_malformed\|skipped_unroutable_topic\|send_failed` | исход операторского replay DLT (dry-run не считается) |
 
 В Prometheus имена получают стандартные суффиксы: `payments_transfer_requests_total`,
 `payments_transfer_execution_time_seconds_count`.
@@ -278,6 +342,7 @@ com.fintech.payments
 ├── idempotency/  защита от повторных запросов (Idempotency-Key)
 ├── fraud/        антифрод: config / domain / repository / service / messaging
 ├── review/       ручной разбор: api / dto / domain / repository / service
+├── admin/        операторский replay DLT: api / dto / domain / service / kafka / security
 ├── observability/ метрики Micrometer (бизнес-события, исполнение, DLT)
 └── ...
 ```
@@ -324,6 +389,10 @@ HTTP-контракт проверяется на двух уровнях. `@Web
 | `FraudFlowIT` | пороги правил: `APPROVE` / `MANUAL_REVIEW` / `REJECT` и балансы после каждого исхода |
 | `TransferReviewFlowIT` | approve/reject, повторный разбор -> 409, аудит, конкурентные решения |
 | `KafkaDltFlowIT` | «ядовитое» событие уходит в `transfer.initiated.DLT`, партиция продолжает работать |
+| `DltReplayControllerTest` | обязательный `X-Admin-Token`, 403/503, `limit=0`, отчёт без тела запроса |
+| `DltReplayAccessGuardTest` | kill switch, fail fast при пустом токене, отказ без утечки секрета |
+| `DltReplayServiceTest` | dry-run не публикует, битый payload/чужой топик пропускаются, `SEND_FAILED` не рвёт отчёт |
+| `DltReplayIT` | чтение DLT, возврат события в живой топик без `kafka_dlt-*`, застрявший `PENDING` -> `COMPLETED` |
 
 Первый запуск `verify` дольше: Testcontainers скачивает образы и стартует брокер.
 Юнит-тесты работают с моками и не требуют ни Docker, ни запущенного `docker compose`.

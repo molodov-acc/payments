@@ -61,6 +61,23 @@ spring:
       ack-mode: record
 
 app:
+  # Операторский replay «ядовитых» сообщений из DLT (см. admin/dlt).
+  admin:
+    dlt-replay:
+      # Kill switch. Выключенный replay отвечает 503 и не читает DLT.
+      enabled: ${DLT_REPLAY_ENABLED:false}
+      # Заглушка аутентификации до Spring Security: общий секрет в заголовке X-Admin-Token.
+      # enabled=true при пустом токене — приложение не стартует (fail fast, иначе дыра).
+      token: ${DLT_REPLAY_TOKEN:}
+      # Отдельная группа читателя DLT. Offset'ы НЕ коммитятся: replay повторяемый,
+      # а не «одноразовый». Идемпотентность обеспечивает домен (fraud_checks UNIQUE,
+      # execute для COMPLETED — no-op).
+      consumer-group: ${DLT_REPLAY_CONSUMER_GROUP:payments-dlt-replay}
+      # Запрос синхронный: короткий poll, чтобы оператор быстро получил отчёт.
+      poll-timeout: ${DLT_REPLAY_POLL_TIMEOUT:1s}
+      send-timeout: ${DLT_REPLAY_SEND_TIMEOUT:5s}
+      default-limit: ${DLT_REPLAY_DEFAULT_LIMIT:50}
+      max-limit: ${DLT_REPLAY_MAX_LIMIT:500}
   kafka:
     topics:
       transfer-initiated: ${KAFKA_TOPIC_TRANSFER_INITIATED:transfer.initiated}

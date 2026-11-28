@@ -9,6 +9,12 @@ spring:
       auto-offset-reset: earliest
 
 app:
+  admin:
+    dlt-replay:
+      # В тестах replay включён: токен — фиксированная строка, которую
+      # передают заголовком X-Admin-Token (см. DltReplayIT).
+      enabled: true
+      token: it-admin-token
   kafka:
     retry:
       # Продакшн-политика 1s -> 2s -> 4s замедлила бы тесты DLT без пользы:

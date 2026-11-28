@@ -73,6 +73,24 @@ public class GlobalExceptionHandler {
 		return problem(HttpStatus.BAD_REQUEST, "Bad request", ex.getMessage(), "bad-request");
 	}
 
+	/**
+	 * Неверный или отсутствующий админ-токен (replay DLT). Детали проверки
+	 * наружу не отдаём: клиент не должен понимать, «почти угадал» он или нет.
+	 */
+	@ExceptionHandler(ForbiddenException.class)
+	public ProblemDetail handleForbidden(ForbiddenException ex) {
+		return problem(HttpStatus.FORBIDDEN, "Forbidden", ex.getMessage(), "forbidden");
+	}
+
+	/**
+	 * Админская функция выключена конфигурацией: 503, а не 404 — эндпоинт есть,
+	 * но временно не работает, и оператору нужна именно эта причина.
+	 */
+	@ExceptionHandler(ReplayDisabledException.class)
+	public ProblemDetail handleReplayDisabled(ReplayDisabledException ex) {
+		return problem(HttpStatus.SERVICE_UNAVAILABLE, "Replay disabled", ex.getMessage(), "replay-disabled");
+	}
+
 	@ExceptionHandler(MissingRequestHeaderException.class)
 	public ProblemDetail handleMissingHeader(MissingRequestHeaderException ex) {
 		return problem(HttpStatus.BAD_REQUEST, "Missing request header",
