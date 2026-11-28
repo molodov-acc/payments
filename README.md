@@ -10,7 +10,7 @@
 
 - [Стек](#стек) · [Требования](#требования) · [Быстрый старт](#быстрый-старт)
 - [Схема потоков](#схема-потоков) · [API](#api) · [Как проходит перевод](#как-проходит-перевод)
-- [Ручной разбор (MANUAL_REVIEW)](#ручной-разбор-manual_review) · [Ошибки, повторы и DLT](#ошибки-повторы-и-dlt) · [Replay DLT](#replay-dlt-админский-endpoint)
+- [Ручной разбор (MANUAL_REVIEW)](#ручной-разбор-manual_review) · [Ошибки, повторы и DLT](#ошибки-повторы-и-dlt) · [Replay DLT](#replay-dlt-админский-endpoint) · [Outbox](#надёжная-публикация-событий-outbox)
 - [Метрики](#метрики) · [Health probes](#health-probes) · [Антифрод-правила](#антифрод-правила)
 - [Локальная инфраструктура](#локальная-инфраструктура) · [Структура пакетов](#структура-пакетов) · [Миграции](#миграции)
 - [Тесты](#тесты) · [CI](#ci) · [Ограничения и что дальше](#ограничения-и-что-дальше)
@@ -58,8 +58,9 @@ docker compose ps
 Один процесс, но три «потока»: синхронный REST, асинхронная проверка через Kafka и
 операторское восстановление из DLT.
 
-**Основной сценарий.** Деньги не двигаются, пока антифрод не вынес решение, а событие
-публикуется только после коммита транзакции создания перевода.
+**Основной сценарий.** Деньги не двигаются, пока антифрод не вынес решение. Событие
+пишется в таблицу outbox в **той же транзакции**, что и перевод, а в Kafka его отправляет
+отдельный relay — поэтому падение процесса после коммита событие не теряет.
 
 ```mermaid
 flowchart LR
@@ -69,6 +70,7 @@ flowchart LR
     subgraph svc["payment-processing-service"]
         ctrl["TransferController<br/>POST /api/v1/transfers"]
         facade["TransferFacade<br/>PENDING + снимок ответа в одной транзакции"]
+        relay["OutboxRelay<br/>FOR UPDATE SKIP LOCKED"]
         consumer["FraudCheckConsumer<br/>группа payments-fraud-check"]
         rules["FraudRuleEngine<br/>сумма + velocity"]
         exec["TransferExecutionService<br/>PESSIMISTIC_WRITE, id по возрастанию"]
@@ -81,13 +83,15 @@ flowchart LR
 
     client -->|"1. Idempotency-Key + тело"| ctrl
     ctrl --> facade
-    facade -->|"2. перевод + ключ"| db
-    facade -.->|"3. AFTER_COMMIT, ключ = transferId"| topic
-    topic -->|"4. событие"| consumer
+    facade -->|"2. перевод + ключ идемпотентности"| db
+    facade -->|"3. событие в outbox, та же транзакция"| db
+    relay -->|"4. NEW-строки -> Kafka, ключ = transferId"| topic
+    relay -->|"5. PUBLISHED или backoff"| db
+    topic -->|"6. событие"| consumer
     consumer --> rules
-    rules -->|"5. решение и статус"| db
+    rules -->|"7. решение и статус"| db
     consumer -->|"APPROVE"| exec
-    exec -->|"6. списание и зачисление"| db
+    exec -->|"8. списание и зачисление"| db
     consumer -.->|"ошибка после всех повторов"| dlt
     operator -->|"POST /api/v1/admin/dlt/replay"| replay
     dlt --> replay
@@ -215,8 +219,10 @@ curl -s localhost:8080/api/v1/transfers/<transferId>
 ## Как проходит перевод
 
 1. `POST /api/v1/transfers` с заголовком `Idempotency-Key` создаёт перевод в статусе
-   `PENDING` и сохраняет ответ. Деньги на этом шаге **не двигаются**.
-2. После коммита транзакции в Kafka уходит `TransferInitiatedEvent` в топик `transfer.initiated`.
+   `PENDING`, сохраняет ответ и ставит событие в outbox — всё в одной транзакции.
+   Деньги на этом шаге **не двигаются**.
+2. Relay (по умолчанию раз в секунду) забирает `NEW`-строки outbox и публикует
+   `TransferInitiatedEvent` в топик `transfer.initiated`.
 3. Консьюмер антифрода (группа `payments-fraud-check`) применяет правила:
    лимит суммы и velocity (число переводов счёта за окно времени).
 4. Решение сохраняется в `fraud_checks` — одна строка на перевод (`UNIQUE(transfer_id)`):
@@ -402,6 +408,77 @@ curl -s -X POST localhost:8080/api/v1/admin/dlt/replay \
 | `DLT_REPLAY_DEFAULT_LIMIT` | `50` | записей за вызов, если `limit` не указан |
 | `DLT_REPLAY_MAX_LIMIT` | `500` | верхняя граница; больше — урезается, в отчёте `truncated` |
 
+## Надёжная публикация событий (Outbox)
+
+Публикация «после коммита» (`@TransactionalEventListener(AFTER_COMMIT)`) давала at-most-once:
+падение процесса между коммитом перевода и отправкой оставляло перевод в `PENDING`
+без события. Шаг 14 заменяет её Transactional Outbox.
+
+**Как устроено.**
+
+1. `TransferService.create` в своей транзакции пишет строку в `outbox_messages` рядом с
+   `transfers` и `idempotency_keys`. `OutboxWriter.append` помечен
+   `@Transactional(propagation = MANDATORY)`: вызвать его вне транзакции нельзя, иначе
+   событие закоммитилось бы отдельно от перевода.
+2. `OutboxRelayScheduler` раз в `app.outbox.relay.interval` (по умолчанию `1s`) вызывает
+   `OutboxRelayService.relayPending()`. Тот одним запросом забирает батч
+   `WHERE status = 'NEW' AND next_attempt_at <= now() ORDER BY created_at, id LIMIT n
+   FOR UPDATE SKIP LOCKED` и публикует строки по порядку.
+3. После `ack` брокера строка становится `PUBLISHED` в той же транзакции. При отказе —
+   `attempts += 1`, экспоненциальный `next_attempt_at` (5s -> 10s -> ... -> 5m),
+   после `max-attempts` (10) строка паркуется в `FAILED` и ждёт человека.
+
+Payload в БД — готовый JSON, а relay публикует его строкой (`StringSerializer`): релей не
+парсит событие и не знает доменных классов, новый тип события не требует его правок.
+На проводе байты те же, что раньше писал `JsonSerializer`, поэтому контракт консьюмера
+не изменился.
+
+**Что это меняет.**
+
+| Было (`AFTER_COMMIT`) | Стало (outbox) |
+|---|---|
+| падение между коммитом и отправкой теряло событие | событие лежит в БД, потеря невозможна |
+| повторов не было: `KafkaTemplate` отправлял один раз | до 10 попыток с backoff, затем `FAILED` |
+| событие нельзя было увидеть до отправки | `SELECT * FROM outbox_messages WHERE aggregate_id = '<transferId>'` |
+| публикация, не успевшая уйти при остановке, терялась | первый тик после старта дренирует backlog |
+
+**Гарантия — at-least-once, а не exactly-once.** Окно: брокер подтвердил запись, процесс упал
+до коммита отметки `PUBLISHED` — после рестарта строка уйдёт повторно. Дубли безопасны,
+потому что домен идемпотентен: `UNIQUE(fraud_checks.transfer_id)` переиспользует решение,
+исполнение `COMPLETED` перевода — no-op. Exactly-once дал бы только outbox с CDC (Debezium)
+или Kafka transactions.
+
+**Цена.** Публикация синхронная и внутри транзакции батча: строки заблокированы на время
+сетевого вызова. Границы — `batch-size` и `send-timeout`; при полностью недоступном брокере
+тик ограничен `send-timeout * batch-size`. Более строгий вариант — claim-токен и три фазы
+(claim -> send -> mark) или отдельная таблица «в работе».
+
+**Операции.**
+
+```sql
+-- что не ушло и почему
+SELECT id, event_type, aggregate_id, attempts, last_error, next_attempt_at
+FROM outbox_messages WHERE status IN ('NEW', 'FAILED') ORDER BY created_at;
+
+-- вернуть припаркованную строку в работу после починки причины
+UPDATE outbox_messages SET status = 'NEW', attempts = 0, next_attempt_at = now()
+WHERE id = '<outbox-id>';
+```
+
+`PUBLISHED`-строки удаляются раз в час, если старше `retention` (7 дней). `FAILED` не
+удаляются никогда: это очередь на ручной разбор, а не мусор.
+
+| Переменная | По умолчанию | Смысл |
+|---|---|---|
+| `OUTBOX_RELAY_ENABLED` | `true` | kill switch релея; при `false` строки копятся в БД |
+| `OUTBOX_RELAY_INTERVAL` | `1s` | период опроса = верхняя граница задержки доставки |
+| `OUTBOX_RELAY_BATCH_SIZE` | `50` | строк на тик |
+| `OUTBOX_RELAY_SEND_TIMEOUT` | `5s` | ожидание `ack` брокера |
+| `OUTBOX_RELAY_MAX_ATTEMPTS` | `10` | после этого строка -> `FAILED` |
+| `OUTBOX_RELAY_INITIAL_BACKOFF` / `OUTBOX_RELAY_MAX_BACKOFF` | `5s` / `5m` | экспоненциальная пауза между попытками |
+| `OUTBOX_CLEANUP_ENABLED` | `true` | уборка опубликованных строк |
+| `OUTBOX_CLEANUP_RETENTION` | `7d` | сколько хранить `PUBLISHED` |
+
 ## Метрики
 
 Actuator открыт на `/actuator`: `health`, `info`, `metrics` и `prometheus`.
@@ -424,6 +501,7 @@ curl -s localhost:8080/actuator/metrics/payments.transfer.requests
 | `payments.review.decisions` | counter | `action=approve\|reject` | решения ручного разбора |
 | `payments.dlt.publications` | counter | `reason=deserialization\|exception` | сообщения, реально опубликованные в DLT |
 | `payments.dlt.replays` | counter | `outcome=replayed\|skipped_malformed\|skipped_unroutable_topic\|send_failed` | исход операторского replay DLT (dry-run не считается) |
+| `payments.outbox.events` | counter | `result=published\|retried\|dead` | исход публикации строки outbox |
 
 В Prometheus имена получают стандартные суффиксы: `payments_transfer_requests_total`,
 `payments_transfer_execution_time_seconds_count`.
@@ -437,7 +515,10 @@ curl -s localhost:8080/actuator/metrics/payments.transfer.requests
 - таймер исполнения стоит снаружи `@Transactional`-бина и включает commit/flush —
   внутри метода он бы занижал латентность;
 - метрика DLT инкрементится после успешной публикации копии, а не после исчерпания
-  повторов, поэтому счётчик не врёт при сбое самого DLT.
+  повторов, поэтому счётчик не врёт при сбое самого DLT;
+- исключение из правила выше — `payments.outbox.events`: релей считает исход отправки
+  внутри транзакции, потому что его интересует факт `ack` брокера, а не факт коммита отметки
+  в БД; при откате коммита строка уйдёт повторно, и это честно видно в метрике.
 
 ## Health probes
 
@@ -498,7 +579,7 @@ ZooKeeper не используется. Автосоздание топиков
 
 | Топик | Продюсер | Консьюмер |
 |---|---|---|
-| `transfer.initiated` | `TransferEventPublisher` (после коммита БД) | `FraudCheckConsumer`, группа `payments-fraud-check` |
+| `transfer.initiated` | `OutboxRelay` (публикует строку outbox) | `FraudCheckConsumer`, группа `payments-fraud-check` |
 | `transfer.initiated.DLT` | `DeadLetterPublishingRecoverer` (после исчерпания повторов) | пока нет: разбор вручную через Kafka UI / console consumer |
 
 ## Структура пакетов
@@ -513,6 +594,7 @@ com.fintech.payments
 ├── fraud/        антифрод: config / domain / repository / service / messaging
 ├── review/       ручной разбор: api / dto / domain / repository / service
 ├── admin/        операторский replay DLT: api / dto / domain / service / kafka / security
+├── outbox/       Transactional Outbox: domain / dto / repository / service / relay
 ├── observability/ метрики Micrometer (бизнес-события, исполнение, DLT)
 └── ...
 ```
@@ -563,6 +645,11 @@ HTTP-контракт проверяется на двух уровнях. `@Web
 | `DltReplayAccessGuardTest` | kill switch, fail fast при пустом токене, отказ без утечки секрета |
 | `DltReplayServiceTest` | dry-run не публикует, битый payload/чужой топик пропускаются, `SEND_FAILED` не рвёт отчёт |
 | `DltReplayIT` | чтение DLT, возврат события в живой топик без `kafka_dlt-*`, застрявший `PENDING` -> `COMPLETED` |
+| `OutboxMessageTest` | переходы состояний: backoff ниже лимита, `FAILED` после лимита, обрезка `last_error` |
+| `OutboxWriterTest` | payload сериализуется в JSON, сбой сериализации не сохраняет строку |
+| `OutboxRelayServiceTest` | публикация/ретрай/парковка, пустой батч не трогает брокер, прерывание, cleanup |
+| `OutboxRelaySchedulerTest` | тик не падает при сбое БД, cleanup уважает kill switch и retention |
+| `OutboxFlowIT` | планировщик публикует строку -> `COMPLETED`; откат создания не оставляет строк; повторный тик не дублирует; cleanup удаляет только `PUBLISHED` |
 
 Первый запуск `verify` дольше: Testcontainers скачивает образы и стартует брокер.
 Юнит-тесты работают с моками и не требуют ни Docker, ни запущенного `docker compose`.
@@ -611,7 +698,8 @@ GitHub Actions, workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 | Область | Как сейчас | Что нужно в проде |
 |---|---|---|
-| Доставка событий | событие публикуется после коммита (`@TransactionalEventListener`, `AFTER_COMMIT`): падение процесса между коммитом и отправкой оставляет перевод в `PENDING` без события (at-most-once) | Transactional Outbox: строка `outbox` пишется в транзакции перевода, отдельный relay публикует и ретраит; либо CDC (Debezium) |
+| Доставка событий | Transactional Outbox: строка `outbox_messages` пишется в транзакции перевода, relay публикует и ретраит. Гарантия — at-least-once: падение после `ack` брокера и до коммита отметки даёт повторную публикацию | CDC (Debezium) или Kafka transactions для exactly-once; вынос relay в отдельный воркер и партиционирование outbox |
+| Эксплуатация outbox | строки `FAILED` возвращаются в работу SQL-ом вручную, API для redrive нет; relay держит блокировки на время публикации батча | admin-endpoint redrive (как у DLT), алерты на рост `NEW`/`FAILED`, claim-токен вместо блокировки на время сетевого вызова |
 | Зависшие переводы | нет reconciler'а: `PENDING` после технического сбоя исполнения никто не добивает автоматически, повторный review даёт `409` | планировщик: «старые» `PENDING` → повторная постановка события или `FAILED` с причиной; saga с шагами |
 | Дубли | at-least-once приходит от Kafka; дубли закрыты доменом (`UNIQUE(fraud_checks.transfer_id)`, исполнение `COMPLETED` — no-op) | те же инварианты + идемпотентность на шлюзе, outbox как единственный источник публикаций |
 | Идемпотентность | `idempotency_keys` растёт без TTL, нет состояния `IN_FLIGHT` для параллельных запросов с одним ключом | TTL/партиционирование, статус `PROCESSING`, горячий слой в Redis |
@@ -627,7 +715,8 @@ GitHub Actions, workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ### Порядок работ, если бы это был прод
 
-1. **Outbox + reconciler** — закрывают единственный сценарий потери события и «зависший» перевод.
+1. **Reconciler «зависших» переводов** — единственный оставшийся сценарий «перевод застрял»
+   (`outbox` уже закрыт шагом 14).
 2. **Spring Security + ledger** — деньги клиентов невозможны без ролей, аудита и двойной записи.
 3. **SASL_SSL и non-blocking retries** — безопасность транспорта и устойчивость партиции.
 4. **Tracing и алерты** — без них инцидент в асинхронном потоке не диагностируется.
@@ -639,9 +728,11 @@ GitHub Actions, workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 - отсутствие deadlock при переводах: блокировка счетов в порядке возрастания `id`;
 - at-least-once без двойного списания: решение читается из `fraud_checks`, `COMPLETED` — no-op;
 - retry с экспоненциальной паузой, DLT и повторяемый (не одноразовый) replay;
+- событие не теряется между коммитом и Kafka: outbox в одной транзакции с переводом,
+  relay с backoff и парковкой `FAILED`, at-least-once без двойного списания;
 - единый `ProblemDetail` на все ошибки, включая 405/415 и отсутствующие заголовки;
 - схема БД только из Liquibase, `ddl-auto: validate` ловит расхождение Entity и DDL при старте;
-- 230 тестов, из них 67 — интеграционные на реальных Postgres и Kafka, плюс зелёный CI на каждый пуш.
+- 249 тестов, из них 71 — интеграционные на реальных Postgres и Kafka, плюс зелёный CI на каждый пуш.
 
 ## Документация проекта
 

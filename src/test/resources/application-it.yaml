@@ -15,6 +15,18 @@ app:
       # передают заголовком X-Admin-Token (см. DltReplayIT).
       enabled: true
       token: it-admin-token
+  outbox:
+    relay:
+      # Штатный интервал 1s добавил бы до секунды к каждому переводу в IT.
+      # 100ms ускоряет сценарии, не меняя логику релея.
+      interval: 100ms
+      initial-backoff: ${OUTBOX_IT_INITIAL_BACKOFF:1s}
+      max-backoff: ${OUTBOX_IT_MAX_BACKOFF:2s}
+      max-attempts: 3
+    cleanup:
+      # Уборка не должна вмешиваться в прогон: первый тик — уже после тестов.
+      interval: 1h
+      initial-delay: 1h
   kafka:
     retry:
       # Продакшн-политика 1s -> 2s -> 4s замедлила бы тесты DLT без пользы:

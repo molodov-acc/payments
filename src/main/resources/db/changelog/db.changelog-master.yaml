@@ -23,3 +23,7 @@ databaseChangeLog:
   - include:
       file: changes/004-create-transfer-reviews.yaml
       relativeToChangelogFile: true
+
+  - include:
+      file: changes/005-create-outbox.yaml
+      relativeToChangelogFile: true

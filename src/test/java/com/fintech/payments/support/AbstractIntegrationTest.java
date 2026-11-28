@@ -3,6 +3,7 @@ package com.fintech.payments.support;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fintech.payments.account.dto.AccountResponse;
 import com.fintech.payments.account.dto.CreateAccountRequest;
+import com.fintech.payments.outbox.relay.OutboxRelayService;
 import com.fintech.payments.transfer.domain.TransferStatus;
 import com.fintech.payments.transfer.dto.CreateTransferRequest;
 import com.fintech.payments.transfer.dto.TransferResponse;
@@ -35,7 +36,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * Что здесь проверяется по построению:
  *   - Liquibase-миграции применяются на пустую БД;
  *   - ddl-auto: validate сравнивает Entity с реальным DDL (иначе контекст не поднимется);
- *   - @KafkaListener, NewTopic, AFTER_COMMIT-публикация работают вместе.
+ *   - @KafkaListener, NewTopic и outbox-relay (публикация событий из БД) работают вместе.
  *
  * Тесты делят одну БД и один брокер, поэтому состояние чистится перед каждым тестом.
  * @Transactional на тесте здесь не работает как изоляция: консьюмер пишет в БД
@@ -64,13 +65,22 @@ public abstract class AbstractIntegrationTest {
 	protected JdbcTemplate jdbcTemplate;
 
 	/**
+	 * Релей outbox. В проде тик делает планировщик; в тестах мы вызываем его явно
+	 * сразу после создания перевода — так сценарии не зависят от расписания,
+	 * не платят до 100 мс за перевод и не оставляют «хвостовых» NEW-строк,
+	 * которые могли бы уехать в Kafka уже после TRUNCATE следующего теста.
+	 */
+	@Autowired
+	protected OutboxRelayService outboxRelayService;
+
+	/**
 	 * Порядок таблиц не важен из-за CASCADE, но перечислены все: так список
 	 * приходится обновлять при появлении новой таблицы, и это заметно на ревью.
 	 */
 	@BeforeEach
 	protected void resetDatabase() {
 		jdbcTemplate.execute("""
-				TRUNCATE TABLE transfer_reviews, fraud_checks, idempotency_keys, transfers, accounts
+				TRUNCATE TABLE outbox_messages, transfer_reviews, fraud_checks, idempotency_keys, transfers, accounts
 				RESTART IDENTITY CASCADE
 				""");
 	}
@@ -98,6 +108,9 @@ public abstract class AbstractIntegrationTest {
 			var result = performCreateTransfer(fromAccountId, toAccountId, amount, idempotencyKey)
 					.andExpect(status().isCreated())
 					.andReturn();
+			// Явный тик relay: событие из outbox уходит в брокер детерминированно,
+			// в тестовом потоке, а не «когда-нибудь по расписанию».
+			outboxRelayService.relayPending();
 			return read(result, TransferResponse.class).id();
 		} catch (Exception ex) {
 			throw new IllegalStateException("Cannot create transfer via REST", ex);
@@ -118,8 +131,8 @@ public abstract class AbstractIntegrationTest {
 	}
 
 	/**
-	 * Статус меняется асинхронно: событие уходит в Kafka после коммита, решение
-	 * принимает консьюмер в другом потоке. Поэтому не Thread.sleep, а Awaitility:
+	 * Статус меняется асинхронно: событие публикует outbox-relay, решение принимает
+	 * консьюмер в другом потоке. Поэтому не Thread.sleep, а Awaitility:
 	 * опрос до 30 секунд с ранним выходом, как только состояние совпало.
 	 */
 	protected void awaitTransferStatus(UUID transferId, TransferStatus expected) {

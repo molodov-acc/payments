@@ -1,0 +1,104 @@
+databaseChangeLog:
+  # Transactional Outbox (шаг 14).
+  # Строка outbox пишется в ТОЙ ЖЕ транзакции, что и изменение домена (создание перевода),
+  # поэтому событие не может потеряться между коммитом БД и отправкой в Kafka:
+  # либо закоммичены и перевод, и событие, либо ничего.
+  # Публикует отдельный процесс (outbox-relay): читает NEW-строки, отправляет в брокер
+  # и только после подтверждения помечает строку PUBLISHED.
+  - changeSet:
+      id: 005-create-outbox-messages
+      author: molodov
+      changes:
+        - createTable:
+            tableName: outbox_messages
+            columns:
+              - column:
+                  name: id
+                  type: uuid
+                  defaultValueComputed: gen_random_uuid()
+                  constraints:
+                    primaryKey: true
+                    primaryKeyName: pk_outbox_messages
+                    nullable: false
+              - column:
+                  name: event_type
+                  type: varchar(100)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: topic
+                  type: varchar(200)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: message_key
+                  type: varchar(100)
+                  constraints:
+                    nullable: false
+              - column:
+                  name: aggregate_id
+                  type: uuid
+                  constraints:
+                    nullable: false
+              - column:
+                  # Готовый JSON — ровно те байты, которые уедут в брокер.
+                  # text, а не jsonb: контракт события проверяется приложением,
+                  # а jsonb потребовал бы отдельного маппинга в Hibernate.
+                  name: payload
+                  type: text
+                  constraints:
+                    nullable: false
+              - column:
+                  name: status
+                  type: varchar(20)
+                  defaultValue: NEW
+                  constraints:
+                    nullable: false
+              - column:
+                  name: attempts
+                  type: int
+                  defaultValueNumeric: 0
+                  constraints:
+                    nullable: false
+              - column:
+                  name: last_error
+                  type: varchar(500)
+              - column:
+                  name: created_at
+                  type: timestamptz
+                  defaultValueComputed: now()
+                  constraints:
+                    nullable: false
+              - column:
+                  # До какого момента строку нельзя брать в работу: экспоненциальный
+                  # backoff после неудачных попыток. Для свежей строки = created_at.
+                  name: next_attempt_at
+                  type: timestamptz
+                  defaultValueComputed: now()
+                  constraints:
+                    nullable: false
+              - column:
+                  name: published_at
+                  type: timestamptz
+        - sql:
+            sql: ALTER TABLE outbox_messages ADD CONSTRAINT chk_outbox_messages_status CHECK (status IN ('NEW', 'PUBLISHED', 'FAILED'))
+        - sql:
+            sql: ALTER TABLE outbox_messages ADD CONSTRAINT chk_outbox_messages_attempts_positive CHECK (attempts >= 0)
+
+        # Частичный индекс: relay интересуют только неопубликованные строки,
+        # и в индексе лежат только они. Публикации (их большинство) индекс не раздувают.
+        - sql:
+            sql: CREATE INDEX idx_outbox_messages_pending ON outbox_messages (next_attempt_at, created_at) WHERE status = 'NEW'
+
+        # Индекс под cleanup: удаление PUBLISHED старше retention.
+        - createIndex:
+            tableName: outbox_messages
+            indexName: idx_outbox_messages_status_published
+            columns:
+              - column:
+                  name: status
+              - column:
+                  name: published_at
+      rollback:
+        - dropTable:
+            tableName: outbox_messages

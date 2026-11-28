@@ -6,9 +6,12 @@ import com.fintech.payments.common.dto.PageResponse;
 import com.fintech.payments.common.exception.BadRequestException;
 import com.fintech.payments.common.exception.ConflictException;
 import com.fintech.payments.common.exception.ResourceNotFoundException;
+import com.fintech.payments.config.KafkaTopicsProperties;
 import com.fintech.payments.idempotency.domain.IdempotencyRecord;
 import com.fintech.payments.idempotency.service.IdempotencyService;
 import com.fintech.payments.idempotency.service.RequestHasher;
+import com.fintech.payments.outbox.dto.OutboxEvent;
+import com.fintech.payments.outbox.service.OutboxWriter;
 import com.fintech.payments.transfer.domain.Transfer;
 import com.fintech.payments.transfer.domain.TransferStatus;
 import com.fintech.payments.transfer.dto.CreateTransferRequest;
@@ -17,7 +20,6 @@ import com.fintech.payments.transfer.event.TransferInitiatedEvent;
 import com.fintech.payments.transfer.mapper.TransferMapper;
 import com.fintech.payments.transfer.repository.TransferRepository;
 import lombok.RequiredArgsConstructor;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
@@ -39,10 +41,11 @@ public class TransferService {
 	private final IdempotencyService idempotencyService;
 	private final ObjectMapper objectMapper;
 	private final TransferExecutionService transferExecutionService;
-	private final ApplicationEventPublisher eventPublisher;
+	private final OutboxWriter outboxWriter;
+	private final KafkaTopicsProperties topics;
 
 	/**
-	 * Создаёт перевод и публикует событие для антифрод-проверки.
+	 * Создаёт перевод и ставит событие в outbox для антифрод-проверки.
 	 * Деньги на этом шаге НЕ двигаются: списание/зачисление выполнит
 	 * антифрод-консьюмер после решения APPROVE. Поэтому счета проверяются
 	 * без блокировок — актуальность повторно проверяется перед списанием.
@@ -70,15 +73,22 @@ public class TransferService {
 		);
 		transferRepository.save(transfer);
 
-		// Событие уйдёт в Kafka только после успешного коммита (AFTER_COMMIT):
-		// откат БД не должен порождать событие о несуществующем переводе.
-		eventPublisher.publishEvent(new TransferInitiatedEvent(
+		// Событие пишется в outbox в ТОЙ ЖЕ транзакции, что и перевод:
+		// либо закоммичены и перевод, и событие, либо ничего. Падение процесса
+		// после коммита больше не теряет событие — его отправит outbox-relay.
+		outboxWriter.append(new OutboxEvent(
+				TransferInitiatedEvent.EVENT_TYPE,
+				topics.transferInitiated(),
+				transfer.getId().toString(),
 				transfer.getId(),
-				transfer.getFromAccountId(),
-				transfer.getToAccountId(),
-				transfer.getAmount(),
-				transfer.getCurrency(),
-				transfer.getCreatedAt()
+				new TransferInitiatedEvent(
+						transfer.getId(),
+						transfer.getFromAccountId(),
+						transfer.getToAccountId(),
+						transfer.getAmount(),
+						transfer.getCurrency(),
+						transfer.getCreatedAt()
+				)
 		));
 
 		var response = transferMapper.toResponse(transfer);

@@ -35,6 +35,7 @@ public class PaymentsMetrics {
 	public static final String REVIEW_DECISIONS = "payments.review.decisions";
 	public static final String DLT_PUBLICATIONS = "payments.dlt.publications";
 	public static final String DLT_REPLAYS = "payments.dlt.replays";
+	public static final String OUTBOX_EVENTS = "payments.outbox.events";
 
 	private final MeterRegistry registry;
 
@@ -95,6 +96,19 @@ public class PaymentsMetrics {
 	 */
 	public void dltReplay(String outcome) {
 		counter(DLT_REPLAYS, "DLT records processed by admin replay", "outcome", outcome).increment();
+	}
+
+	/**
+	 * Исход публикации одной строки outbox: published / retried / dead.
+	 * Тег — фиксированный набор значений из OutboxRelayService, без id и топика:
+	 * серий ровно три, кардинальность не растёт.
+	 *
+	 * Счётчик инкрементится внутри транзакции релея, поэтому при откате коммита
+	 * метрика «опубликовано» останется увеличенной — это осознанно: нас интересует
+	 * факт отправки в брокер, а не факт коммита отметки в БД.
+	 */
+	public void outboxEvent(String result) {
+		counter(OUTBOX_EVENTS, "Outbox relay publication outcomes", "result", result).increment();
 	}
 
 	private Counter counter(String name, String description, String tagName, String tagValue) {

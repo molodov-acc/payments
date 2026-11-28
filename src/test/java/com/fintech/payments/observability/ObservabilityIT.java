@@ -1,5 +1,6 @@
 package com.fintech.payments.observability;
 
+import com.fintech.payments.observability.metrics.PaymentsMetrics;
 import com.fintech.payments.support.AbstractIntegrationTest;
 import com.fintech.payments.transfer.domain.TransferStatus;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -39,6 +40,9 @@ class ObservabilityIT extends AbstractIntegrationTest {
 				.isGreaterThanOrEqualTo(1.0);
 		assertThat(counter("payments.fraud.decisions", "decision", "approve"))
 				.isGreaterThanOrEqualTo(1.0);
+		// Публикация идёт через outbox-relay: именно он считает исход публикации.
+		assertThat(counter(PaymentsMetrics.OUTBOX_EVENTS, "result", "published"))
+				.isGreaterThanOrEqualTo(1.0);
 		assertThat(meterRegistry.get("payments.transfer.execution.time")
 				.tag("result", "success")
 				.timer()
@@ -52,6 +56,7 @@ class ObservabilityIT extends AbstractIntegrationTest {
 				.andExpect(status().isOk())
 				.andExpect(content().string(containsString("payments_transfer_requests_total")))
 				.andExpect(content().string(containsString("payments_fraud_decisions_total")))
+				.andExpect(content().string(containsString("payments_outbox_events_total")))
 				.andExpect(content().string(containsString("payments_transfer_execution_time_seconds")));
 
 		mockMvc.perform(get("/actuator/metrics/payments.transfer.requests"))

@@ -17,7 +17,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * HTTP -> Postgres -> Kafka -> антифрод -> Postgres.
  *
  * Юнит-тесты такую связку не проверяют: там моки, а здесь настоящие миграции
- * Liquibase, ddl-auto: validate на живом DDL, AFTER_COMMIT-публикация события
+ * Liquibase, ddl-auto: validate на живом DDL, outbox-relay вместо прямой публикации
  * и работающий @KafkaListener.
  */
 class TransferApiIT extends AbstractIntegrationTest {

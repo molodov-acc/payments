@@ -8,9 +8,12 @@ import com.fintech.payments.account.domain.AccountStatus;
 import com.fintech.payments.common.exception.BadRequestException;
 import com.fintech.payments.common.exception.BusinessRuleException;
 import com.fintech.payments.common.exception.ConflictException;
+import com.fintech.payments.config.KafkaTopicsProperties;
 import com.fintech.payments.idempotency.domain.IdempotencyRecord;
 import com.fintech.payments.idempotency.service.IdempotencyService;
 import com.fintech.payments.idempotency.service.RequestHasher;
+import com.fintech.payments.outbox.dto.OutboxEvent;
+import com.fintech.payments.outbox.service.OutboxWriter;
 import com.fintech.payments.transfer.domain.Transfer;
 import com.fintech.payments.transfer.domain.TransferStatus;
 import com.fintech.payments.transfer.dto.CreateTransferRequest;
@@ -26,7 +29,6 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -53,6 +55,7 @@ import static org.mockito.Mockito.when;
 class TransferServiceTest {
 
 	private static final String IDEMPOTENCY_KEY = "transfer-key-0001";
+	private static final String TOPIC = "transfer.initiated";
 	private static final Instant CREATED_AT = Instant.parse("2026-11-28T10:00:00Z");
 
 	@Mock
@@ -65,7 +68,7 @@ class TransferServiceTest {
 	private TransferExecutionService transferExecutionService;
 
 	@Mock
-	private ApplicationEventPublisher eventPublisher;
+	private OutboxWriter outboxWriter;
 
 	private final ObjectMapper objectMapper = JsonMapper.builder()
 			.addModule(new JavaTimeModule())
@@ -81,12 +84,13 @@ class TransferServiceTest {
 				idempotencyService,
 				objectMapper,
 				transferExecutionService,
-				eventPublisher
+				outboxWriter,
+				new KafkaTopicsProperties(TOPIC, TOPIC + ".DLT")
 		);
 	}
 
 	@Test
-	void create_registersPendingTransferAndPublishesEvent() {
+	void create_registersPendingTransferAndWritesOutboxEvent() {
 		var source = account("RUB", AccountStatus.ACTIVE);
 		var target = account("RUB", AccountStatus.ACTIVE);
 		var accounts = new TransferExecutionService.TransferAccounts(source, target);
@@ -113,14 +117,24 @@ class TransferServiceTest {
 		// Деньги при создании не двигаются: исполнение — забота антифрод-консьюмера.
 		verify(transferExecutionService, never()).apply(any(), any());
 
-		var eventCaptor = ArgumentCaptor.forClass(TransferInitiatedEvent.class);
-		verify(eventPublisher).publishEvent(eventCaptor.capture());
-		assertThat(eventCaptor.getValue().transferId()).isEqualTo(result.response().id());
-		assertThat(eventCaptor.getValue().fromAccountId()).isEqualTo(source.getId());
-		assertThat(eventCaptor.getValue().toAccountId()).isEqualTo(target.getId());
-		assertThat(eventCaptor.getValue().amount()).isEqualByComparingTo("100.00");
-		assertThat(eventCaptor.getValue().currency()).isEqualTo("RUB");
-		assertThat(eventCaptor.getValue().occurredAt()).isEqualTo(CREATED_AT);
+		var eventCaptor = ArgumentCaptor.forClass(OutboxEvent.class);
+		verify(outboxWriter).append(eventCaptor.capture());
+		var outboxEvent = eventCaptor.getValue();
+		// Событие уходит не в Kafka, а в outbox — в ту же транзакцию: адрес и ключ
+		// фиксируются здесь, отправкой занимается relay.
+		assertThat(outboxEvent.eventType()).isEqualTo(TransferInitiatedEvent.EVENT_TYPE);
+		assertThat(outboxEvent.topic()).isEqualTo(TOPIC);
+		assertThat(outboxEvent.messageKey()).isEqualTo(result.response().id().toString());
+		assertThat(outboxEvent.aggregateId()).isEqualTo(result.response().id());
+
+		assertThat(outboxEvent.payload()).isInstanceOf(TransferInitiatedEvent.class);
+		var event = (TransferInitiatedEvent) outboxEvent.payload();
+		assertThat(event.transferId()).isEqualTo(result.response().id());
+		assertThat(event.fromAccountId()).isEqualTo(source.getId());
+		assertThat(event.toAccountId()).isEqualTo(target.getId());
+		assertThat(event.amount()).isEqualByComparingTo("100.00");
+		assertThat(event.currency()).isEqualTo("RUB");
+		assertThat(event.occurredAt()).isEqualTo(CREATED_AT);
 
 		InOrder inOrder = inOrder(transferExecutionService, transferRepository);
 		inOrder.verify(transferExecutionService).validateAccounts(source.getId(), target.getId());
@@ -148,7 +162,7 @@ class TransferServiceTest {
 		assertThat(result.replayed()).isTrue();
 		assertThat(result.response().id()).isEqualTo(storedResponse.id());
 		verify(transferRepository, never()).save(any());
-		verify(eventPublisher, never()).publishEvent(any(TransferInitiatedEvent.class));
+		verify(outboxWriter, never()).append(any());
 	}
 
 	@Test
@@ -186,7 +200,7 @@ class TransferServiceTest {
 				.hasMessageContaining("not active");
 
 		verify(transferRepository, never()).save(any());
-		verify(eventPublisher, never()).publishEvent(any(TransferInitiatedEvent.class));
+		verify(outboxWriter, never()).append(any());
 	}
 
 	@Test

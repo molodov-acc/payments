@@ -78,6 +78,30 @@ app:
       send-timeout: ${DLT_REPLAY_SEND_TIMEOUT:5s}
       default-limit: ${DLT_REPLAY_DEFAULT_LIMIT:50}
       max-limit: ${DLT_REPLAY_MAX_LIMIT:500}
+  # Надёжная публикация событий: Transactional Outbox.
+  # Строка outbox пишется в транзакции домена, relay публикует её в Kafka и ретраит.
+  outbox:
+    relay:
+      # Kill switch. При false бин планировщика не создаётся: события копятся
+      # в outbox_messages и уйдут в брокер после включения (обслуживание Kafka).
+      enabled: ${OUTBOX_RELAY_ENABLED:true}
+      # Период опроса outbox. Он же — верхняя граница задержки между коммитом
+      # перевода и событием в Kafka (в проде это же значение задаёт latency budget).
+      interval: ${OUTBOX_RELAY_INTERVAL:1s}
+      batch-size: ${OUTBOX_RELAY_BATCH_SIZE:50}
+      # Публикация синхронная: без ack нельзя решить, помечать строку или ретраить.
+      send-timeout: ${OUTBOX_RELAY_SEND_TIMEOUT:5s}
+      # После 10 неудач строка паркуется в FAILED и ждёт человека, а не крутится вечно.
+      max-attempts: ${OUTBOX_RELAY_MAX_ATTEMPTS:10}
+      initial-backoff: ${OUTBOX_RELAY_INITIAL_BACKOFF:5s}
+      max-backoff: ${OUTBOX_RELAY_MAX_BACKOFF:5m}
+    cleanup:
+      # Уборка PUBLISHED-строк, чтобы таблица не росла вечно.
+      # FAILED не удаляются никогда: это очередь на ручной разбор.
+      enabled: ${OUTBOX_CLEANUP_ENABLED:true}
+      interval: ${OUTBOX_CLEANUP_INTERVAL:1h}
+      initial-delay: ${OUTBOX_CLEANUP_INITIAL_DELAY:5m}
+      retention: ${OUTBOX_CLEANUP_RETENTION:7d}
   kafka:
     topics:
       transfer-initiated: ${KAFKA_TOPIC_TRANSFER_INITIATED:transfer.initiated}

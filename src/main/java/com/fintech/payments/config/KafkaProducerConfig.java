@@ -21,6 +21,17 @@ import org.springframework.kafka.support.serializer.JsonSerializer;
 @Configuration
 public class KafkaProducerConfig {
 
+	/**
+	 * Шаблон outbox-relay. Публикует уже сериализованный JSON строкой, поэтому
+	 * StringSerializer вместо JsonSerializer: relay не парсит событие и не зависит
+	 * от доменных классов. На проводе получаются те же байты, что пишет JsonSerializer
+	 * обычного шаблона (общий ObjectMapper, ISO-8601 для Instant).
+	 *
+	 * Имя бина используется как имя поля в OutboxRelayService — при нескольких
+	 * KafkaTemplate<String, ?> в контексте это делает выбор бина однозначным.
+	 */
+	public static final String OUTBOX_TEMPLATE_BEAN = "outboxKafkaTemplate";
+
 	@Bean
 	public ProducerFactory<String, Object> producerFactory(KafkaProperties kafkaProperties,
 														   KafkaConnectionDetails connectionDetails,
@@ -33,6 +44,22 @@ public class KafkaProducerConfig {
 
 	@Bean
 	public KafkaTemplate<String, Object> kafkaTemplate(ProducerFactory<String, Object> producerFactory) {
+		return new KafkaTemplate<>(producerFactory);
+	}
+
+	/**
+	 * Отдельная фабрика: значение — готовая JSON-строка из outbox.
+	 * Настройки (acks=all, enable.idempotence, bootstrap) те же, что у основного
+	 * продюсера: KafkaProducerSupport читает spring.kafka.producer.* и
+	 * KafkaConnectionDetails (в IT — контейнер Testcontainers).
+	 */
+	@Bean(OUTBOX_TEMPLATE_BEAN)
+	public KafkaTemplate<String, String> outboxKafkaTemplate(KafkaProperties kafkaProperties,
+			KafkaConnectionDetails connectionDetails) {
+		var producerFactory = new DefaultKafkaProducerFactory<>(
+				KafkaProducerSupport.producerProperties(kafkaProperties, connectionDetails),
+				new StringSerializer(),
+				new StringSerializer());
 		return new KafkaTemplate<>(producerFactory);
 	}
 }

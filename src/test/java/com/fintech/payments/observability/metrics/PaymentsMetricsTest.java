@@ -79,6 +79,16 @@ class PaymentsMetricsTest {
 		assertThat(counter(PaymentsMetrics.DLT_PUBLICATIONS, "reason", "deserialization")).isEqualTo(1.0);
 	}
 
+	@Test
+	void countsOutboxOutcomesByResult() {
+		metrics.outboxEvent("published");
+		metrics.outboxEvent("published");
+		metrics.outboxEvent("retried");
+
+		assertThat(counter(PaymentsMetrics.OUTBOX_EVENTS, "result", "published")).isEqualTo(2.0);
+		assertThat(counter(PaymentsMetrics.OUTBOX_EVENTS, "result", "retried")).isEqualTo(1.0);
+	}
+
 	private double counter(String name, String tagName, String tagValue) {
 		return registry.get(name).tag(tagName, tagValue).counter().count();
 	}

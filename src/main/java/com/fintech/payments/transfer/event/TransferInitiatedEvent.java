@@ -17,4 +17,12 @@ public record TransferInitiatedEvent(
 		String currency,
 		Instant occurredAt
 ) {
+
+	/**
+	 * Имя события для outbox (колонка event_type). Совпадает с именем топика
+	 * по умолчанию, но это разные роли: топик можно переопределить конфигом,
+	 * а тип события — часть контракта данных.
+	 */
+	public static final String EVENT_TYPE = "transfer.initiated";
 }
+
