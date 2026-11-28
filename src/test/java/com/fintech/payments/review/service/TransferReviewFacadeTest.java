@@ -2,11 +2,12 @@ package com.fintech.payments.review.service;
 
 import com.fintech.payments.common.exception.BadRequestException;
 import com.fintech.payments.common.exception.InsufficientFundsException;
+import com.fintech.payments.observability.metrics.PaymentsMetrics;
 import com.fintech.payments.review.domain.ReviewAction;
 import com.fintech.payments.review.dto.ReviewTransferRequest;
 import com.fintech.payments.transfer.domain.TransferStatus;
 import com.fintech.payments.transfer.dto.TransferResponse;
-import com.fintech.payments.transfer.service.TransferExecutionService;
+import com.fintech.payments.transfer.service.MeasuredTransferExecutor;
 import com.fintech.payments.transfer.service.TransferService;
 import com.fintech.payments.transfer.service.TransferStatusService;
 import org.junit.jupiter.api.Test;
@@ -40,13 +41,16 @@ class TransferReviewFacadeTest {
 	private TransferReviewService transferReviewService;
 
 	@Mock
-	private TransferExecutionService transferExecutionService;
+	private MeasuredTransferExecutor transferExecutor;
 
 	@Mock
 	private TransferStatusService transferStatusService;
 
 	@Mock
 	private TransferService transferService;
+
+	@Mock
+	private PaymentsMetrics paymentsMetrics;
 
 	@InjectMocks
 	private TransferReviewFacade transferReviewFacade;
@@ -65,7 +69,8 @@ class TransferReviewFacadeTest {
 		verify(transferReviewService).decide(eq(transferId), eq(REVIEWER), captor.capture());
 		assertThat(captor.getValue().action()).isEqualTo(ReviewAction.APPROVE);
 		assertThat(captor.getValue().comment()).isEqualTo("looks fine");
-		verify(transferExecutionService).execute(transferId);
+		verify(paymentsMetrics).reviewDecision(ReviewAction.APPROVE);
+		verify(transferExecutor).execute(transferId);
 		verifyNoInteractions(transferStatusService);
 	}
 
@@ -94,7 +99,8 @@ class TransferReviewFacadeTest {
 		assertThat(result).isSameAs(rejected);
 		verify(transferReviewService).decide(transferId, REVIEWER,
 				new ReviewTransferRequest(ReviewAction.REJECT, "suspicious owner"));
-		verifyNoInteractions(transferExecutionService, transferStatusService);
+		verify(paymentsMetrics).reviewDecision(ReviewAction.REJECT);
+		verifyNoInteractions(transferExecutor, transferStatusService);
 	}
 
 	@Test
@@ -102,7 +108,7 @@ class TransferReviewFacadeTest {
 		var transferId = UUID.randomUUID();
 		var failure = new InsufficientFundsException("Insufficient funds on account");
 		when(transferService.getById(transferId)).thenReturn(response(transferId, TransferStatus.FAILED));
-		doThrow(failure).when(transferExecutionService).execute(transferId);
+		doThrow(failure).when(transferExecutor).execute(transferId);
 
 		var result = transferReviewFacade.review(transferId, REVIEWER,
 				new ReviewTransferRequest(ReviewAction.APPROVE, null));
@@ -115,7 +121,7 @@ class TransferReviewFacadeTest {
 	void review_rethrowsTechnicalFailureForClientRetry() {
 		var transferId = UUID.randomUUID();
 		doThrow(new PessimisticLockingFailureException("lock timeout"))
-				.when(transferExecutionService).execute(transferId);
+				.when(transferExecutor).execute(transferId);
 
 		assertThatThrownBy(() -> transferReviewFacade.review(transferId, REVIEWER,
 				new ReviewTransferRequest(ReviewAction.APPROVE, null)))
@@ -134,8 +140,8 @@ class TransferReviewFacadeTest {
 				.isInstanceOf(BadRequestException.class)
 				.hasMessageContaining("X-Reviewer-Id");
 
-		verifyNoInteractions(transferReviewService, transferExecutionService,
-				transferStatusService, transferService);
+		verifyNoInteractions(transferReviewService, transferExecutor,
+				transferStatusService, transferService, paymentsMetrics);
 	}
 
 	@Test
@@ -159,8 +165,8 @@ class TransferReviewFacadeTest {
 				.isInstanceOf(BadRequestException.class)
 				.hasMessageContaining("comment is required");
 
-		verifyNoInteractions(transferReviewService, transferExecutionService,
-				transferStatusService, transferService);
+		verifyNoInteractions(transferReviewService, transferExecutor,
+				transferStatusService, transferService, paymentsMetrics);
 	}
 
 	private static TransferResponse response(UUID id, TransferStatus status) {

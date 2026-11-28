@@ -1,6 +1,8 @@
 package com.fintech.payments.config;
 
 import com.fintech.payments.common.exception.ResourceNotFoundException;
+import com.fintech.payments.observability.metrics.PaymentsMetrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
@@ -172,7 +174,8 @@ class KafkaRetryDltIntegrationTest {
 				new KafkaRetryProperties(3, Duration.ofMillis(20), 2.0));
 		return config.kafkaCommonErrorHandler(
 				config.deadLetterPublishingRecoverer(jsonTemplate, bytesTemplate, topics),
-				backOff);
+				backOff,
+				new PaymentsMetrics(new SimpleMeterRegistry()));
 	}
 
 	private static KafkaTemplate<String, Object> jsonTemplate(EmbeddedKafkaBroker broker) {

@@ -87,10 +87,18 @@ server:
   shutdown: graceful
 
 management:
+  # В Boot 3.5 экспорт метрик не включается одной зависимостью: реестр в classpath
+  # есть, но Prometheus-эндпоинт регистрируется только при явном enabled=true.
+  prometheus:
+    metrics:
+      export:
+        enabled: true
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        # prometheus — тот же реестр метрик в текстовом формате для скрейпинга;
+        # metrics остаётся удобным для ручной проверки отдельных серий.
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       show-details: always

@@ -1,6 +1,7 @@
 package com.fintech.payments.config;
 
 import com.fintech.payments.common.exception.ResourceNotFoundException;
+import com.fintech.payments.observability.metrics.PaymentsMetrics;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -66,9 +67,13 @@ public class KafkaErrorHandlingConfig {
 	@Bean
 	public CommonErrorHandler kafkaCommonErrorHandler(
 			DeadLetterPublishingRecoverer recoverer,
-			@Qualifier(RETRY_BACK_OFF_BEAN) BackOff backOff) {
+			@Qualifier(RETRY_BACK_OFF_BEAN) BackOff backOff,
+			PaymentsMetrics metrics) {
 
-		var handler = new DefaultErrorHandler(recoverer, backOff);
+		// Метрика DLT инкрементится после успешной публикации копии (см. декоратор),
+		// а не после исчерпания повторов — иначе счётчик врал бы при сбое самого DLT.
+		var meteredRecoverer = new MetricsRecordingRecoverer(recoverer, metrics);
+		var handler = new DefaultErrorHandler(meteredRecoverer, backOff);
 		// Повторять «перевод не найден» бессмысленно: за 7 секунд он не появится.
 		// Такие ошибки уходят в DLT сразу, без пауз.
 		handler.addNotRetryableExceptions(ResourceNotFoundException.class);

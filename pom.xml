@@ -59,6 +59,14 @@
 			<groupId>org.springframework.boot</groupId>
 			<artifactId>spring-boot-starter-actuator</artifactId>
 		</dependency>
+		<!--
+			Prometheus-формат для /actuator/prometheus — стандарт де-факто для дашбордов
+			и алертов. Версия управляется spring-boot-dependencies, явная не нужна.
+		-->
+		<dependency>
+			<groupId>io.micrometer</groupId>
+			<artifactId>micrometer-registry-prometheus</artifactId>
+		</dependency>
 
 		<!-- ============ Code generation / boilerplate ============ -->
 		<dependency>

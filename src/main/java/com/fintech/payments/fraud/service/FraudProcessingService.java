@@ -2,8 +2,9 @@ package com.fintech.payments.fraud.service;
 
 import com.fintech.payments.common.exception.BusinessRuleException;
 import com.fintech.payments.fraud.domain.FraudDecision;
+import com.fintech.payments.observability.metrics.PaymentsMetrics;
 import com.fintech.payments.transfer.event.TransferInitiatedEvent;
-import com.fintech.payments.transfer.service.TransferExecutionService;
+import com.fintech.payments.transfer.service.MeasuredTransferExecutor;
 import com.fintech.payments.transfer.service.TransferStatusService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -19,8 +20,8 @@ import java.util.UUID;
  * Намеренно НЕ @Transactional. Здесь два независимых шага, каждый со своей
  * транзакцией:
  *   1) решение антифрода + статус перевода (FraudCheckService);
- *   2) движение денег (TransferExecutionService) и, если не удалось,
- *      фиксация FAILED (TransferStatusService).
+ *   2) движение денег (MeasuredTransferExecutor -> TransferExecutionService)
+ *      и, если не удалось, фиксация FAILED (TransferStatusService).
  *
  * Почему не одной транзакцией: RuntimeException из исполнения помечает транзакцию
  * rollback-only, и запись решения тоже откатилась бы. Тогда повторная доставка
@@ -35,14 +36,18 @@ public class FraudProcessingService {
 	private static final String FRAUD_CHECK_UNIQUE_CONSTRAINT = "uq_fraud_checks_transfer";
 
 	private final FraudCheckService fraudCheckService;
-	private final TransferExecutionService transferExecutionService;
+	private final MeasuredTransferExecutor transferExecutor;
 	private final TransferStatusService transferStatusService;
+	private final PaymentsMetrics metrics;
 
 	public void process(TransferInitiatedEvent event) {
 		var decision = evaluate(event);
 		if (decision.isEmpty()) {
 			return;
 		}
+		// Решение уже закоммичено (evaluate — отдельная транзакция),
+		// поэтому метрика фиксирует результат, а не попытку.
+		metrics.fraudDecision(decision.get());
 		if (decision.get() == FraudDecision.APPROVE) {
 			executeApproved(event.transferId());
 		}
@@ -64,7 +69,7 @@ public class FraudProcessingService {
 
 	private void executeApproved(UUID transferId) {
 		try {
-			transferExecutionService.execute(transferId);
+			transferExecutor.execute(transferId);
 			log.info("Transfer {} approved by fraud check and completed", transferId);
 		} catch (BusinessRuleException ex) {
 			// Бизнес-отказ исполнения (нет денег, счёт заблокирован) ретраить бессмысленно:

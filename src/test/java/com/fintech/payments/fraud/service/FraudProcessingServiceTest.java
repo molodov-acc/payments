@@ -2,8 +2,9 @@ package com.fintech.payments.fraud.service;
 
 import com.fintech.payments.common.exception.InsufficientFundsException;
 import com.fintech.payments.fraud.domain.FraudDecision;
+import com.fintech.payments.observability.metrics.PaymentsMetrics;
 import com.fintech.payments.transfer.event.TransferInitiatedEvent;
-import com.fintech.payments.transfer.service.TransferExecutionService;
+import com.fintech.payments.transfer.service.MeasuredTransferExecutor;
 import com.fintech.payments.transfer.service.TransferStatusService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -33,10 +34,13 @@ class FraudProcessingServiceTest {
 	private FraudCheckService fraudCheckService;
 
 	@Mock
-	private TransferExecutionService transferExecutionService;
+	private MeasuredTransferExecutor transferExecutor;
 
 	@Mock
 	private TransferStatusService transferStatusService;
+
+	@Mock
+	private PaymentsMetrics paymentsMetrics;
 
 	@InjectMocks
 	private FraudProcessingService fraudProcessingService;
@@ -48,7 +52,8 @@ class FraudProcessingServiceTest {
 
 		fraudProcessingService.process(event);
 
-		verify(transferExecutionService).execute(event.transferId());
+		verify(paymentsMetrics).fraudDecision(FraudDecision.APPROVE);
+		verify(transferExecutor).execute(event.transferId());
 		verifyNoInteractions(transferStatusService);
 	}
 
@@ -59,7 +64,8 @@ class FraudProcessingServiceTest {
 
 		fraudProcessingService.process(event);
 
-		verifyNoInteractions(transferExecutionService, transferStatusService);
+		verify(paymentsMetrics).fraudDecision(FraudDecision.MANUAL_REVIEW);
+		verifyNoInteractions(transferExecutor, transferStatusService);
 	}
 
 	@Test
@@ -69,7 +75,8 @@ class FraudProcessingServiceTest {
 
 		fraudProcessingService.process(event);
 
-		verifyNoInteractions(transferExecutionService, transferStatusService);
+		verify(paymentsMetrics).fraudDecision(FraudDecision.REJECT);
+		verifyNoInteractions(transferExecutor, transferStatusService);
 	}
 
 	@Test
@@ -79,7 +86,7 @@ class FraudProcessingServiceTest {
 
 		fraudProcessingService.process(event);
 
-		verifyNoInteractions(transferExecutionService, transferStatusService);
+		verifyNoInteractions(transferExecutor, transferStatusService, paymentsMetrics);
 	}
 
 	@Test
@@ -87,7 +94,7 @@ class FraudProcessingServiceTest {
 		var event = event();
 		when(fraudCheckService.evaluate(event)).thenReturn(Optional.of(FraudDecision.APPROVE));
 		var failure = new InsufficientFundsException("Insufficient funds on account");
-		doThrow(failure).when(transferExecutionService).execute(event.transferId());
+		doThrow(failure).when(transferExecutor).execute(event.transferId());
 
 		fraudProcessingService.process(event);
 
@@ -99,7 +106,7 @@ class FraudProcessingServiceTest {
 		var event = event();
 		when(fraudCheckService.evaluate(event)).thenReturn(Optional.of(FraudDecision.APPROVE));
 		doThrow(new PessimisticLockingFailureException("lock timeout"))
-				.when(transferExecutionService).execute(event.transferId());
+				.when(transferExecutor).execute(event.transferId());
 
 		assertThatThrownBy(() -> fraudProcessingService.process(event))
 				.isInstanceOf(PessimisticLockingFailureException.class);
@@ -117,7 +124,8 @@ class FraudProcessingServiceTest {
 
 		fraudProcessingService.process(event);
 
-		verify(transferExecutionService).execute(event.transferId());
+		verify(paymentsMetrics).fraudDecision(FraudDecision.APPROVE);
+		verify(transferExecutor).execute(event.transferId());
 	}
 
 	@Test
@@ -128,7 +136,7 @@ class FraudProcessingServiceTest {
 		when(fraudCheckService.evaluate(event)).thenThrow(violation);
 
 		assertThatThrownBy(() -> fraudProcessingService.process(event)).isSameAs(violation);
-		verifyNoInteractions(transferExecutionService, transferStatusService);
+		verifyNoInteractions(transferExecutor, transferStatusService, paymentsMetrics);
 	}
 
 	private static TransferInitiatedEvent event() {

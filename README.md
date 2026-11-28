@@ -169,6 +169,42 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
 | `KAFKA_RETRY_INITIAL_INTERVAL` | `1s` | первая пауза |
 | `KAFKA_RETRY_MULTIPLIER` | `2.0` | множитель паузы |
 
+## Метрики
+
+Actuator открыт на `/actuator`: `health`, `info`, `metrics` и `prometheus`.
+Метрики собирает Micrometer. Prometheus-регистр добавлен зависимостью, но одного
+этого мало: экспорт включается явно (`management.prometheus.metrics.export.enabled=true`),
+иначе Actuator регистрирует только `health`, `info`, `metrics`. Отдельный агент
+для локального запуска не нужен:
+
+```bash
+curl -s localhost:8080/actuator/prometheus | grep '^payments_'
+curl -s localhost:8080/actuator/metrics/payments.transfer.requests
+```
+
+| Метрика | Тип | Теги | Смысл |
+|---|---|---|---|
+| `payments.transfer.requests` | counter | `result=created\|replayed` | создан новый перевод или отдан повтор по `Idempotency-Key` |
+| `payments.fraud.decisions` | counter | `decision=approve\|manual_review\|reject` | решение антифрода (включая переиспользованное при гонке) |
+| `payments.transfer.execution.time` | timer | `result=success\|failed` | время исполнения вместе с коммитом транзакции |
+| `payments.transfer.failures` | counter | `reason=insufficient_funds\|business_rule\|technical` | отказы исполнения по причине |
+| `payments.review.decisions` | counter | `action=approve\|reject` | решения ручного разбора |
+| `payments.dlt.publications` | counter | `reason=deserialization\|exception` | сообщения, реально опубликованные в DLT |
+
+В Prometheus имена получают стандартные суффиксы: `payments_transfer_requests_total`,
+`payments_transfer_execution_time_seconds_count`.
+
+Правила, которые соблюдаются осознанно:
+
+- в тегах только ограниченные enum-значения — ни `transferId`, ни суммы, ни ревьюера;
+  иначе число временных серий в Prometheus растёт неограниченно;
+- счётчики не участвуют в транзакциях БД: инкремент стоит после коммита (facade/decorator),
+  поэтому метрика означает результат, а не попытку;
+- таймер исполнения стоит снаружи `@Transactional`-бина и включает commit/flush —
+  внутри метода он бы занижал латентность;
+- метрика DLT инкрементится после успешной публикации копии, а не после исчерпания
+  повторов, поэтому счётчик не врёт при сбое самого DLT.
+
 ## Антифрод-правила
 
 | Правило | Порог по умолчанию | Настройка |
@@ -221,6 +257,7 @@ com.fintech.payments
 ├── idempotency/  защита от повторных запросов (Idempotency-Key)
 ├── fraud/        антифрод: config / domain / repository / service / messaging
 ├── review/       ручной разбор: api / dto / domain / repository / service
+├── observability/ метрики Micrometer (бизнес-события, исполнение, DLT)
 └── ...
 ```
 

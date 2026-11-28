@@ -2,10 +2,11 @@ package com.fintech.payments.review.service;
 
 import com.fintech.payments.common.exception.BadRequestException;
 import com.fintech.payments.common.exception.BusinessRuleException;
+import com.fintech.payments.observability.metrics.PaymentsMetrics;
 import com.fintech.payments.review.domain.ReviewAction;
 import com.fintech.payments.review.dto.ReviewTransferRequest;
 import com.fintech.payments.transfer.dto.TransferResponse;
-import com.fintech.payments.transfer.service.TransferExecutionService;
+import com.fintech.payments.transfer.service.MeasuredTransferExecutor;
 import com.fintech.payments.transfer.service.TransferService;
 import com.fintech.payments.transfer.service.TransferStatusService;
 import lombok.RequiredArgsConstructor;
@@ -18,7 +19,7 @@ import java.util.UUID;
  * Оркестрация ручного разбора. Намеренно НЕ @Transactional: здесь три
  * независимые транзакции, как в FraudProcessingService шага 7:
  *   1) решение ревьюера + аудит (TransferReviewService.decide);
- *   2) движение денег (TransferExecutionService.execute);
+ *   2) движение денег (MeasuredTransferExecutor -> TransferExecutionService);
  *   3) FAILED при бизнес-отказе исполнения (TransferStatusService.markFailed).
  *
  * Если бы всё было одной транзакцией, ошибка исполнения откатила бы аудит,
@@ -35,9 +36,10 @@ public class TransferReviewFacade {
 	private static final int MAX_REVIEWER_LENGTH = 100;
 
 	private final TransferReviewService transferReviewService;
-	private final TransferExecutionService transferExecutionService;
+	private final MeasuredTransferExecutor transferExecutor;
 	private final TransferStatusService transferStatusService;
 	private final TransferService transferService;
+	private final PaymentsMetrics metrics;
 
 	public TransferResponse review(UUID transferId, String reviewerHeader, ReviewTransferRequest request) {
 		// Дешёвые проверки — до блокировки строки в БД.
@@ -45,6 +47,9 @@ public class TransferReviewFacade {
 		var normalized = normalize(request);
 
 		transferReviewService.decide(transferId, reviewer, normalized);
+		// Решение закоммичено (отдельная транзакция), поэтому метрика —
+		// про принятое решение, а не про попытку (409 сюда не доходит).
+		metrics.reviewDecision(normalized.action());
 
 		if (normalized.action() == ReviewAction.APPROVE) {
 			executeApproved(transferId);
@@ -57,7 +62,7 @@ public class TransferReviewFacade {
 
 	private void executeApproved(UUID transferId) {
 		try {
-			transferExecutionService.execute(transferId);
+			transferExecutor.execute(transferId);
 			log.info("Transfer {} approved manually and completed", transferId);
 		} catch (BusinessRuleException ex) {
 			// Бизнес-отказ (нет денег, счёт не активен) ретраить бессмысленно:

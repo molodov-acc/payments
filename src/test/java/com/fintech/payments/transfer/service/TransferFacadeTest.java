@@ -1,6 +1,7 @@
 package com.fintech.payments.transfer.service;
 
 import com.fintech.payments.common.exception.BusinessRuleException;
+import com.fintech.payments.observability.metrics.PaymentsMetrics;
 import com.fintech.payments.transfer.dto.CreateTransferRequest;
 import com.fintech.payments.transfer.dto.TransferResponse;
 import org.junit.jupiter.api.Test;
@@ -19,6 +20,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -29,8 +31,23 @@ class TransferFacadeTest {
 	@Mock
 	private TransferService transferService;
 
+	@Mock
+	private PaymentsMetrics paymentsMetrics;
+
 	@InjectMocks
 	private TransferFacade transferFacade;
+
+	@Test
+	void create_countsNewTransferAsCreated() {
+		var request = new CreateTransferRequest(UUID.randomUUID(), UUID.randomUUID(), new BigDecimal("10"), null);
+		var created = new TransferCreationResult(response(request, UUID.randomUUID()), false);
+		when(transferService.create(anyString(), any(CreateTransferRequest.class))).thenReturn(created);
+
+		var result = transferFacade.create(IDEMPOTENCY_KEY, request);
+
+		assertThat(result).isSameAs(created);
+		verify(paymentsMetrics).transferRequested(false);
+	}
 
 	@Test
 	void create_retriesOnceWhenConcurrentRequestInsertedSameKey() {
@@ -50,6 +67,8 @@ class TransferFacadeTest {
 
 		assertThat(result.replayed()).isTrue();
 		verify(transferService, times(2)).create(anyString(), any(CreateTransferRequest.class));
+		// Ветка гонки заканчивается replay-ответом — метрика должна это отразить.
+		verify(paymentsMetrics).transferRequested(true);
 	}
 
 	@Test
@@ -62,6 +81,8 @@ class TransferFacadeTest {
 				.isSameAs(violation);
 
 		verify(transferService, times(1)).create(anyString(), any(CreateTransferRequest.class));
+		// Неуспешный запрос не считается созданным переводом.
+		verifyNoInteractions(paymentsMetrics);
 	}
 
 	@Test
@@ -72,5 +93,11 @@ class TransferFacadeTest {
 						"RUB", com.fintech.payments.transfer.domain.TransferStatus.PENDING, null, null, null));
 
 		assertThat(transferFacade.getById(id).id()).isEqualTo(id);
+	}
+
+	private static TransferResponse response(CreateTransferRequest request, UUID id) {
+		return new TransferResponse(id, request.fromAccountId(), request.toAccountId(),
+				new BigDecimal("10.00"), "RUB", com.fintech.payments.transfer.domain.TransferStatus.PENDING,
+				null, null, null);
 	}
 }
