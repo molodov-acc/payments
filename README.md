@@ -34,8 +34,9 @@ docker compose ps
 # 3. приложение
 ./mvnw spring-boot:run
 
-# 4. тесты
-./mvnw test
+# 4. тесты: юнит-быстро (без Docker), полный прогон — на Testcontainers
+./mvnw test        # только unit (*Test), инфраструктура не нужна
+./mvnw verify      # unit + интеграционные (*IT) на Postgres/Kafka в контейнерах
 ```
 
 Приложение поднимается на `http://localhost:8080`, health — `/actuator/health`.
@@ -225,6 +226,35 @@ src/main/resources/db/changelog/
 ├── db.changelog-master.yaml   # точка входа
 └── changes/                   # по одному файлу на изменение схемы
 ```
+
+## Тесты
+
+Две фазы, разделённые по Maven-плагинам:
+
+| Команда | Что запускается | Нужен Docker |
+|---|---|---|
+| `./mvnw test` | surefire, классы `*Test` — unit + Mockito | нет |
+| `./mvnw verify` | всё выше плюс failsafe, классы `*IT` — интеграционные на Testcontainers | да |
+
+Интеграционные тесты поднимают `postgres:16-alpine` и `apache/kafka:3.9.1` — те же версии,
+что в `docker-compose.yml`. Контейнеры создаются как бины `@TestConfiguration`, стартуют один
+раз на весь набор и подключаются через `@ServiceConnection`, поэтому в `application-it.yaml`
+нет ни адресов, ни логинов, ни паролей.
+
+| Класс | Что проверяет |
+|---|---|
+| `ApplicationContextIT` | контекст поднимается: Liquibase-миграции + `ddl-auto: validate` на реальном DDL |
+| `TransferApiIT` | REST -> БД -> Kafka -> антифрод -> БД, replay по `Idempotency-Key`, конфликт ключа |
+| `FraudFlowIT` | пороги правил: `APPROVE` / `MANUAL_REVIEW` / `REJECT` и балансы после каждого исхода |
+| `TransferReviewFlowIT` | approve/reject, повторный разбор -> 409, аудит, валидация входа |
+| `KafkaDltFlowIT` | «ядовитое» событие уходит в `transfer.initiated.DLT`, партиция продолжает работать |
+
+Первый запуск `verify` дольше: Testcontainers скачивает образы и стартует брокер.
+Юнит-тесты работают с моками и не требуют ни Docker, ни запущенного `docker compose`.
+
+Кастомные `ProducerFactory` и DLT-продюсер берут адрес брокера из `KafkaConnectionDetails`:
+`@ServiceConnection` действует только на авто-конфигурацию Boot, а собственные фабрики без
+этого писали бы в `localhost:9092`, пока консьюмер слушает контейнер.
 
 ## Документация проекта
 

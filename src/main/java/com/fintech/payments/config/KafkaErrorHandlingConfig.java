@@ -4,6 +4,7 @@ import com.fintech.payments.common.exception.ResourceNotFoundException;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.autoconfigure.kafka.KafkaConnectionDetails;
 import org.springframework.boot.autoconfigure.kafka.KafkaProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -101,12 +102,15 @@ public class KafkaErrorHandlingConfig {
 
 	/**
 	 * Продюсер для DLT-копий с нераспознанным payload. Остальные настройки
-	 * (bootstrap-servers, acks=all, idempotence) берутся из spring.kafka.producer.*.
+	 * (acks=all, idempotence) берутся из spring.kafka.producer.*, а адрес брокера —
+	 * из KafkaConnectionDetails: иначе в интеграционных тестах DLT-копии уезжали бы
+	 * в локальный compose, пока консьюмер слушает контейнер.
 	 */
 	@Bean(DLT_BYTES_TEMPLATE_BEAN)
-	public KafkaTemplate<String, byte[]> dltBytesTemplate(KafkaProperties kafkaProperties) {
+	public KafkaTemplate<String, byte[]> dltBytesTemplate(KafkaProperties kafkaProperties,
+														  KafkaConnectionDetails connectionDetails) {
 		var producerFactory = new DefaultKafkaProducerFactory<>(
-				kafkaProperties.buildProducerProperties(null),
+				KafkaProducerSupport.producerProperties(kafkaProperties, connectionDetails),
 				new StringSerializer(),
 				new ByteArraySerializer());
 		return new KafkaTemplate<>(producerFactory);

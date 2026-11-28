@@ -149,6 +149,26 @@
 					</annotationProcessorPaths>
 				</configuration>
 			</plugin>
+			<!-- Интеграционные тесты (Testcontainers) — отдельная фаза.
+				 ./mvnw test остаётся быстрым и не требует Docker, полный прогон — ./mvnw verify.
+				 Шаблон **/*IT.java; surefire такие классы не подхватывает (у него *Test/*Tests). -->
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-failsafe-plugin</artifactId>
+				<configuration>
+					<includes>
+						<include>**/*IT.java</include>
+					</includes>
+				</configuration>
+				<executions>
+					<execution>
+						<goals>
+							<goal>integration-test</goal>
+							<goal>verify</goal>
+						</goals>
+					</execution>
+				</executions>
+			</plugin>
 		</plugins>
 	</build>
 

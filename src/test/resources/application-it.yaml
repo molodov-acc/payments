@@ -1,0 +1,26 @@
+# Профиль интеграционных тестов (./mvnw verify).
+# Адресов БД и Kafka здесь нет: их подставляет @ServiceConnection из контейнеров
+# (TestcontainersConfiguration в src/test/java/.../support).
+spring:
+  kafka:
+    consumer:
+      # Контейнер пустой, и событие может оказаться в топике раньше, чем консьюмер
+      # получил партиции. С latest такие события потерялись бы -> флаки.
+      auto-offset-reset: earliest
+
+app:
+  kafka:
+    retry:
+      # Продакшн-политика 1s -> 2s -> 4s замедлила бы тесты DLT без пользы:
+      # сценарии проверяют факт доставки в DLT, а не длительность паузы.
+      max-retries: 2
+      initial-interval: 100ms
+      multiplier: 2.0
+
+logging:
+  level:
+    # В main-конфиге DEBUG ради разработки; в тестах он превращает вывод в шум.
+    com.fintech.payments: INFO
+    org.hibernate.SQL: WARN
+    org.apache.kafka: WARN
+    org.springframework.kafka: WARN
